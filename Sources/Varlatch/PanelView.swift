@@ -168,14 +168,20 @@ struct PanelView: View {
         }
     }
 
+    /// "App 0.3.0 · CLI 0.54.1", either part left out when unknown.
+    private var versions: String {
+        let parts = [SettingsView.shortVersion.map { "App \($0)" }, store.cliVersion.map { "CLI \($0.description)" }]
+        return parts.compactMap { $0 }.joined(separator: " · ")
+    }
+
     private var footer: some View {
         HStack(spacing: 4) {
             Group {
-                if let version = store.cliVersion, let newer = controller.availableRelease {
-                    Text(verbatim: "CLI \(version) · ").foregroundColor(.secondary)
+                if store.cliVersion != nil, let newer = controller.availableRelease {
+                    Text(verbatim: "\(versions) · ").foregroundColor(.secondary)
                         + Text(verbatim: "\(newer) available").foregroundColor(.orange)
                 } else {
-                    Text(verbatim: store.cliVersion.map { "CLI \($0.description)" } ?? " ")
+                    Text(verbatim: versions.isEmpty ? " " : versions)
                         .foregroundColor(.secondary)
                 }
             }

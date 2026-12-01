@@ -92,10 +92,15 @@ struct SettingsView: View {
         }
     }
 
+    /// "0.1.0": the version of the running app, without its revision.
+    static var shortVersion: String? {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     /// "Varlatch for macOS 0.1.0 (97d7b10)".
     static var appVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
-        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let version = shortVersion ?? "?"
         let revision = (info["VarlatchSourceRevision"] as? String).flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
         return "Varlatch for macOS \(version)\(revision)"
     }

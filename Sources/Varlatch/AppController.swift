@@ -26,6 +26,8 @@ final class AppController: ObservableObject {
 
     let store: SessionStore
     let signIn: SignInController
+    /// Which browser profile opens links (ADR-0073).
+    let browser: BrowserController
     let releases = ReleaseChecker(cacheURL: AppSupport.directory.appendingPathComponent("update.json"))
     let notifier = Notifier()
     let loginItem = LoginItemController()
@@ -46,6 +48,8 @@ final class AppController: ObservableObject {
         let store = SessionStore(preferences: Preferences(UserDefaults.standard), stateDirectory: AppSupport.directory)
         self.store = store
         signIn = SignInController { store.resolveCLI() }
+        browser = BrowserController(stateDirectory: AppSupport.directory, cli: { store.resolveCLI() },
+                                    systemOpener: { NSWorkspace.shared.open($0) })
     }
 
     func launch() {
@@ -67,6 +71,22 @@ final class AppController: ObservableObject {
             if case .signedIn(let server, _) = outcome { self.store.remember([server]) }
             self.notifier.post(outcome, device: self.deviceSignIn)
         }
+        browser.onNotice = { [weak self] message, isError in
+            self?.notifier.postBrowser(message, isError: isError)
+        }
+        // A new CLI may have `browser`, or lose it; asked once per version.
+        store.$cliVersion
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshBrowser() }
+            .store(in: &subscriptions)
+        // A server signed in to, or gone, has its own choice to show.
+        store.$allServers
+            .map { $0.map(\.server) }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshBrowser() }
+            .store(in: &subscriptions)
         signIn.onFinished = { [weak self] in
             let store = self?.store
             Task { await store?.refresh() }
@@ -157,9 +177,18 @@ final class AppController: ObservableObject {
     /// Signs in to `server` in the browser (renewing is the same). While a
     /// sign-in waits, opens its link again instead.
     func signIn(to server: String) {
-        if let link = signIn.signIn(server: server, ttlArguments: store.preferences.ttlArguments) {
-            open(link)
+        if let link = signIn.signIn(server: server, ttlArguments: store.preferences.ttlArguments),
+           case .browser(let pending, _) = signIn.state {
+            // In the browser chosen for the server that sign-in is for.
+            openLink(link, in: .server(pending))
         }
+    }
+
+    /// The pending browser sign-in's link again: in its server's choice, or
+    /// with `system`, in the system's default browser once.
+    func openSignInLink(system: Bool = false) {
+        guard case .browser(let server, let link?) = signIn.state else { return }
+        openLink(link, in: system ? .system : .server(server))
     }
 
     /// Device sign-in (`login --start` / `--wait`) arrived in CLI 0.14.0.
@@ -196,12 +225,37 @@ final class AppController: ObservableObject {
     /// The server's dashboard is the server's own address.
     func openDashboard(_ server: String? = nil) {
         guard let server = server ?? store.knownServer else { return }
-        open(server)
+        openLink(server, in: .server(server))
     }
 
-    func open(_ address: String) {
+    /// A dashboard, sign-in or release-notes link, through `varlatch browser
+    /// open` (the link on its standard input), or the system's opener with a
+    /// CLI without `browser`.
+    func openLink(_ link: String, in target: BrowserController.OpenTarget) {
+        let browser = self.browser
+        Task { await browser.open(link, in: target) }
+    }
+
+    /// A release's notes, in the default choice.
+    func openReleaseNotes(_ version: Version) {
+        openLink(ReleaseChecker.releaseURL(version).absoluteString, in: .default)
+    }
+
+    /// Any other web page (not a server's, not release notes): the system's
+    /// opener, as before.
+    func openExternal(_ address: String) {
         guard let url = URL(string: address), url.scheme == "https" || url.scheme == "http" else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    /// Whether the CLI has `browser`, then the choices again.
+    func refreshBrowser() {
+        let browser = self.browser
+        let store = self.store
+        Task {
+            await browser.checkCapability(version: store.cliVersion)
+            await browser.refresh(servers: store.servers.map(\.server))
+        }
     }
 
     func copy(_ text: String) {
@@ -222,6 +276,8 @@ final class AppController: ObservableObject {
         Task {
             await store.refreshVersion()
             await store.refresh()
+            await browser.checkCapability(version: store.cliVersion)
+            await browser.refresh(servers: store.servers.map(\.server))
             checkReleases(maxAge: ReleaseRules.panelMaxAge)
             DebugHooks.writeState()
         }
@@ -331,7 +387,7 @@ final class AppController: ObservableObject {
             let script = CLIUpdate.installerScript(path: path, version: version)
             TerminalCommand.run(title: "Updating the Varlatch CLI", command: script, displayCommand: "")
         case .manual:
-            NSWorkspace.shared.open(ReleaseChecker.releaseURL(version))
+            openReleaseNotes(version)
         }
     }
 

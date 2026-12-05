@@ -37,8 +37,8 @@ public struct CLIResult: Equatable, Sendable {
     }
 }
 
-/// One run of the CLI: separate stdout and stderr, stdin closed, an optional
-/// timeout, and a way to stop it. Never blocks the caller; `wait()` suspends
+/// One run of the CLI: separate stdout and stderr, stdin closed (or given
+/// bytes, then closed), an optional timeout, and a way to stop it. Never blocks the caller; `wait()` suspends
 /// until the process has exited and its output is read.
 public final class CLIProcess: @unchecked Sendable {
     public let executable: String
@@ -57,18 +57,33 @@ public final class CLIProcess: @unchecked Sendable {
     private var result: CLIResult?
     private var waiters: [CheckedContinuation<CLIResult, Never>] = []
     private let onStdout: (@Sendable (String) -> Void)?
+    private let input: Data?
+    private let inPipe: Pipe?
 
     /// `onStdout` gets everything printed to stdout so far, each time more
     /// arrives, on a background queue: for the browser sign-in's address.
-    public init(executable: String, arguments: [String], environment: [String: String],
+    /// `input` is written to the CLI's standard input, which is then closed:
+    /// a link that must stay off every process's argument list, such as a
+    /// sign-in link with its callback nonce.
+    public init(executable: String, arguments: [String], environment: [String: String], input: Data? = nil,
                 onStdout: (@Sendable (String) -> Void)? = nil) {
         self.executable = executable
         self.arguments = arguments
         self.onStdout = onStdout
+        self.input = input
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.environment = environment
-        process.standardInput = FileHandle.nullDevice
+        if input != nil {
+            let pipe = Pipe()
+            // A CLI that exits before reading must not end the app with SIGPIPE.
+            _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            inPipe = pipe
+            process.standardInput = pipe
+        } else {
+            inPipe = nil
+            process.standardInput = FileHandle.nullDevice
+        }
         process.standardOutput = outPipe
         process.standardError = errPipe
     }
@@ -95,8 +110,17 @@ public final class CLIProcess: @unchecked Sendable {
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe?.fileHandleForWriting.close()
             finish(CLIResult(exitCode: 127, launchError: "cannot run \(executable): \(error.localizedDescription)"))
             return
+        }
+        if let inPipe, let input {
+            // The CLI sees the end of its input once the write end is closed.
+            let writer = inPipe.fileHandleForWriting
+            DispatchQueue.global().async {
+                try? writer.write(contentsOf: input)
+                try? writer.close()
+            }
         }
         if let timeout {
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
@@ -192,8 +216,8 @@ public final class CLIProcess: @unchecked Sendable {
 public extension CLIProcess {
     /// Runs a command to the end.
     static func run(_ executable: String, _ arguments: [String], environment: [String: String],
-                    timeout: TimeInterval?) async -> CLIResult {
-        let process = CLIProcess(executable: executable, arguments: arguments, environment: environment)
+                    input: Data? = nil, timeout: TimeInterval?) async -> CLIResult {
+        let process = CLIProcess(executable: executable, arguments: arguments, environment: environment, input: input)
         process.start(timeout: timeout)
         return await process.wait()
     }

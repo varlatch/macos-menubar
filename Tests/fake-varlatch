@@ -7,6 +7,10 @@
 #   probe.json   what `status --probe --json` prints (status.json when missing)
 #   fake.env     sourced on every call, so a running app's fake can change
 #                behavior without a restart
+#   browser-list.json  what `browser list --json` prints (none when missing)
+#   browser/     the browser choices `browser set` stores, one file each
+#   opened-stdin what the last `browser open --url-stdin` read
+#   open.json    what `browser open --json` prints (default: chosen)
 #
 # and these variables choose how things end:
 #
@@ -18,6 +22,9 @@
 #   FAKE_START_FAIL   set: `login --start` is refused
 #   FAKE_WAIT         approve | pending-once | deny | expire | hang
 #   FAKE_LOGOUT_FAIL  set: logout fails
+#   FAKE_NO_BROWSER   set: act like a CLI from before `browser`
+#   FAKE_LIST_RC      `browser list`'s exit status (default 0)
+#   FAKE_SET_FAIL     set: `browser set` and `unset` are refused
 dir=${FAKE_VARLATCH_DIR:-$HOME}
 # shellcheck source=/dev/null
 [ -f "$dir/fake.env" ] && . "$dir/fake.env"
@@ -32,6 +39,80 @@ done
 case "${1:-}" in
   --version) echo "varlatch ${FAKE_VERSION:-0.15.1} (migration 26)"; exit 0 ;;
   --help) echo "Usage: varlatch <command>"; exit 0 ;;
+  help)
+    if [ "${2:-}" = browser ] && [ -z "${FAKE_NO_BROWSER:-}" ]; then
+      echo "Usage:"
+      echo "  varlatch browser list [--json]"
+      echo "  varlatch browser open (--server <url> | --default | --system) (<url> | --url-stdin) [--json]"
+    else
+      echo "Usage: varlatch <command> [options]"
+    fi
+    exit 0 ;;
+  browser)
+    if [ -n "${FAKE_NO_BROWSER:-}" ]; then
+      echo "varlatch: unknown command browser" >&2
+      exit 64
+    fi
+    mkdir -p "$dir/browser"
+    # One file per choice: "default", or the server's checksum.
+    target=default
+    [ -n "$server" ] && target=$(printf '%s' "$server" | cksum | cut -d' ' -f1)
+    case "${2:-}" in
+      list)
+        if [ "${FAKE_LIST_RC:-0}" -ne 0 ]; then
+          echo "varlatch browser list: cannot read the browsers" >&2
+          exit "$FAKE_LIST_RC"
+        fi
+        cat "$dir/browser-list.json" 2>/dev/null || echo '{"version":1,"installations":[]}'
+        ;;
+      show)
+        if [ -f "$dir/browser/$target" ]; then
+          source=server; [ "$target" = default ] && source=default
+          file="$dir/browser/$target"
+        elif [ -f "$dir/browser/default" ]; then
+          source=default; file="$dir/browser/default"
+        else
+          echo '{"version":1,"source":"system","install":"system"}'
+          exit 0
+        fi
+        printf '{"version":1,"source":"%s",%s}\n' "$source" "$(cat "$file")"
+        ;;
+      set | unset)
+        if [ -n "${FAKE_SET_FAIL:-}" ]; then
+          echo "varlatch browser $2: not inside agent-safe run r1" >&2
+          exit 78
+        fi
+        if [ "$2" = unset ]; then rm -f "$dir/browser/$target"; exit 0; fi
+        install="" profile="" app=false
+        for ((i = 2; i < ${#args[@]}; i++)); do
+          case "${args[$i]}" in
+            --server) i=$((i + 1)) ;;
+            --default) ;;
+            --profile) i=$((i + 1)); profile=${args[$i]} ;;
+            --app) app=true ;;
+            *) install=${args[$i]} ;;
+          esac
+        done
+        if [ "$install" = system ]; then
+          printf '"install":"system"' > "$dir/browser/$target"
+        elif [ -n "$profile" ]; then
+          printf '"install":"%s","profile":"%s","app":%s' "$install" "$profile" "$app" > "$dir/browser/$target"
+        else
+          printf '"install":"%s","app":%s' "$install" "$app" > "$dir/browser/$target"
+        fi
+        ;;
+      open)
+        cat > "$dir/opened-stdin"
+        if [ -f "$dir/open.json" ]; then
+          cat "$dir/open.json"
+          grep -q '"none"' "$dir/open.json" && exit 1
+        else
+          echo '{"version":1,"opened":"chosen","install":"chrome","profile":"Profile 1","app":false}'
+        fi
+        ;;
+      *) echo "varlatch browser: unknown subcommand" >&2; exit 64 ;;
+    esac
+    exit 0 ;;
   status)
     if [ -n "${FAKE_NO_STATUS:-}" ]; then
       echo "Usage: varlatch <command> [options]" >&2

@@ -27,7 +27,7 @@ struct InstallCLIView: View {
                         Button("Install in Terminal") { controller.installCLI() }
                             .keyboardShortcut(.defaultAction)
                     } else {
-                        Button("Get Homebrew") { controller.open("https://brew.sh") }
+                        Button("Get Homebrew") { controller.openExternal("https://brew.sh") }
                     }
                     Button(copied ? "Copied" : "Copy Command") {
                         controller.copy(AppController.installCommand)
@@ -133,7 +133,7 @@ struct UpdateView: View {
                     .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("Release Notes") { NSWorkspace.shared.open(ReleaseChecker.releaseURL(version)) }
+                    Button("Release Notes") { controller.openReleaseNotes(version) }
                     if update != .manual {
                         Button("Update in Terminal") { controller.updateCLI(to: version) }
                     }

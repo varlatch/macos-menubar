@@ -43,6 +43,9 @@ public final class SessionStore: ObservableObject {
     /// Called with each move into *expiring* or *expired*, whatever the
     /// notification setting says; the app decides whether to show them.
     public var onExpiryEvents: (([ExpiryEvent]) -> Void)?
+    /// Called after each successful read, with the servers shown: remote
+    /// renewal decides from it what to start.
+    public var onStatusRead: (([ServerStatus]) -> Void)?
 
     public let statusTimeout: TimeInterval = 15
     public let verifyTimeout: TimeInterval = 60
@@ -176,6 +179,7 @@ public final class SessionStore: ObservableObject {
             document.servers.contains { $0.server == entry.key && $0.credentialId == entry.value.credentialId }
         }
         emitExpiryEvents()
+        onStatusRead?(servers)
     }
 
     // MARK: Servers seen before

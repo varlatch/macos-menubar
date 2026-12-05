@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Renew from your phone** (Varlatch ADR-0074), with a Varlatch CLI that
+  has `varlatch session renew --remote`. A server's **…** menu gets a
+  **Remote Renewal** switch (`session remote-renewal enable` or `disable`;
+  turning it on shows "Confirm remote renewal on your phone" with the
+  confirmation page, and says in plain words why it cannot be turned on).
+  An enrolled session that is expiring, or expired less than a day ago, is
+  renewed from another device: the app runs
+  `session renew --remote --wait --json` once per session on its own, and
+  finishes a request still waiting when it starts. While it waits the row
+  says "Waiting for approval on another device", with **Cancel**
+  (`--cancel`), and a click opens the request's page in the server's
+  browser profile. After an outcome the row says how it ended (denied,
+  expired, cancelled, refused, chain ended) and offers **Ask on Phone** next
+  to **Renew**, held back until the server's `retryAfter`; the app never
+  asks again on its own. A chain still being ended shows "Finishing sign-out
+  when the server is reachable" with **Clean Up Now** (`session cleanup`).
+  With an older CLI nothing changes.
 - **Open links in a chosen browser profile** (Varlatch ADR-0073), with a
   Varlatch CLI that has `varlatch browser`. Each server's row shows the
   picture of the browser profile its links open in; a click opens a picker

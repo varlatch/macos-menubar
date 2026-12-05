@@ -1,0 +1,496 @@
+import Foundation
+import Testing
+@testable import VarlatchKit
+
+private let a = "https://a.example.com"
+private let page = "https://a.example.com/me/renewals/rnw_1"
+
+/// `remoteRenewal` objects as `status --json` prints them.
+private enum Remote {
+    static let enrolled = #"{"enrolled":true,"pending":null,"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"#
+    static let pending = #"{"enrolled":true,"pending":{"requestedAt":"2026-12-05T10:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","url":"\#(page)"},"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"#
+    static func outcome(_ outcome: String, retryAfter: String? = nil) -> String {
+        let retry = retryAfter.map { "\"\($0)\"" } ?? "null"
+        return #"{"enrolled":true,"pending":null,"lastOutcome":"\#(outcome)","retryAfter":\#(retry),"chainEndPending":false}"#
+    }
+    static let chainEnd = #"{"enrolled":false,"pending":null,"lastOutcome":null,"retryAfter":null,"chainEndPending":true}"#
+}
+
+private func iso(_ date: Date) -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.string(from: date)
+}
+
+struct RemoteRenewalParsingTests {
+    @Test func missingFieldReadsAsNothingToReport() throws {
+        let doc = try #require(StatusDocument.parse(FakeCLI.status(FakeCLI.server(a))))
+        #expect(doc.servers[0].remoteRenewal == .none)
+        #expect(doc.servers[0].remoteRenewal == RemoteRenewalStatus(enrolled: false, pending: nil, lastOutcome: nil,
+                                                                    retryAfter: nil, chainEndPending: false))
+        let null = try #require(StatusDocument.parse(#"{"version":1,"servers":[{"server":"\#(a)","remoteRenewal":null}]}"#))
+        #expect(null.servers[0].remoteRenewal == .none)
+    }
+
+    @Test func fullObject() throws {
+        let doc = try #require(StatusDocument.parse(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending))))
+        let remote = doc.servers[0].remoteRenewal
+        #expect(remote.enrolled)
+        #expect(remote.pending?.url == page)
+        #expect(remote.pending?.expiresAt == ServerStatus.date("2099-01-01T00:00:00Z"))
+        #expect(remote.lastOutcome == nil && !remote.chainEndPending)
+        let refused = try #require(StatusDocument.parse(FakeCLI.status(FakeCLI.server(
+            a, remote: Remote.outcome("refused", retryAfter: "2099-01-01T00:00:00Z")))))
+        #expect(refused.servers[0].remoteRenewal.lastOutcome == "refused")
+        #expect(refused.servers[0].remoteRenewal.retryAfter == ServerStatus.date("2099-01-01T00:00:00Z"))
+    }
+
+    @Test func capabilityFromHelp() {
+        let help = """
+        Usage:
+          varlatch session renew --remote [--server <url>] [--wait] [--cancel] [--json]
+          varlatch session remote-renewal enable [--server <url>] [--no-wait] [--json]
+          varlatch session remote-renewal disable [--server <url>]
+          varlatch session cleanup [--json]
+        """
+        #expect(RemoteRenewalController.Capability.parse(help: help)
+                == .init(renew: true, cancel: true, enroll: true, cleanup: true))
+        let noCancel = help.replacingOccurrences(of: " [--cancel]", with: "")
+        #expect(RemoteRenewalController.Capability.parse(help: noCancel).cancel == false)
+        // Enrollment needs both commands; nothing at all without renew --remote.
+        let noDisable = help.split(separator: "\n").filter { !$0.contains("disable") }.joined(separator: "\n")
+        #expect(RemoteRenewalController.Capability.parse(help: noDisable).enroll == false)
+        #expect(RemoteRenewalController.Capability.parse(help: "Usage: varlatch <command> [options]") == .none)
+        #expect(RemoteRenewalController.Capability.parse(help: "  varlatch session remote-renewal enable\n  varlatch session cleanup") == .none)
+    }
+
+    @Test func renewalWindow() {
+        let now = Date()
+        func status(_ hours: Double, expiring: Bool = false) -> ServerStatus {
+            ServerStatus(server: a, issuedAt: now.addingTimeInterval(hours * 3600 - 12 * 3600),
+                         expiresAt: now.addingTimeInterval(hours * 3600), expired: hours <= 0, expiring: expiring)
+        }
+        #expect(!status(10).inRemoteRenewalWindow(now: now))
+        #expect(status(1, expiring: true).inRemoteRenewalWindow(now: now))
+        #expect(status(-2).inRemoteRenewalWindow(now: now))
+        #expect(!status(-25).inRemoteRenewalWindow(now: now))
+    }
+}
+
+struct RemoteRenewalWordingTests {
+    let fake = FakeCLI()
+
+    func renew(_ variant: String, extra: [String: String] = [:]) async -> RemoteRenewalReport {
+        fake.set(["FAKE_RENEW": variant].merging(extra) { a, _ in a })
+        let result = await CLIProcess.run(FakeCLI.path, ["session", "renew", "--remote", "--server", a, "--wait", "--json"],
+                                          environment: fake.environment, timeout: 20)
+        return .from(result, credentialId: "crd_x")
+    }
+
+    @Test func eachOutcome() async {
+        let approved = await renew("approve")
+        #expect(approved.approved && approved.exitCode == 0 && approved.text == "Renewed from another device")
+        let denied = await renew("deny")
+        #expect(denied.exitCode == 77 && denied.text == "Denied on another device")
+        let expired = await renew("expire")
+        #expect(expired.exitCode == 80 && expired.text == "Expired before anyone approved it")
+        let cancelled = await renew("cancel")
+        #expect(cancelled.exitCode == 81 && cancelled.text == "Request cancelled")
+        let refused = await renew("refuse", extra: ["FAKE_RETRY_AFTER": "2099-01-01T00:00:00Z"])
+        #expect(refused.exitCode == 79 && refused.text == "Refused by the server: asked again too soon after a denial")
+        #expect(refused.retryAfter == ServerStatus.date("2099-01-01T00:00:00Z"))
+        #expect(refused.url == "\(a)/me/renewals/rnw_test")
+        let blocked = await renew("refuse", extra: ["FAKE_RULE": "blocked"])
+        #expect(blocked.text == "Refused by the server: blocked by an admin")
+        let chain = await renew("chain-ended")
+        #expect(chain.exitCode == 79 && chain.text == "Chain ended: sign in again")
+        let unreachable = await renew("unreachable")
+        #expect(unreachable.exitCode == 69 && unreachable.text == "Server unreachable: the request is kept")
+        let pending = await renew("pending")
+        #expect(pending.exitCode == 75 && pending.text == "Still waiting for approval")
+        let other = await renew("other-process")
+        #expect(other.text == "Another varlatch command is handling the request")
+        // An exit status without words: the CLI's last line, never a dump.
+        let crash = await renew("crash")
+        #expect(crash.outcome == nil && crash.text == "Failed: panic: at line 3")
+    }
+
+    @Test func statusOutcomesAndExitCodes() {
+        func words(_ outcome: String?, _ code: Int32 = -1) -> String {
+            RemoteRenewalWords.outcome(outcome, rule: nil, exitCode: code, detail: nil)
+        }
+        #expect(words("lapsed") == "Chain ended: sign in again")
+        #expect(words("sign-in-again") == "Chain ended: sign in again")
+        #expect(words("capped") == "Renewal limit reached: sign in again")
+        #expect(words("refused") == "Refused by the server")
+        #expect(words("not-enrolled") == "Remote renewal is off for this session")
+        // Without a document, by exit status (CLI source: 77 denied, 79 refused).
+        #expect(words(nil, 77) == "Denied on another device")
+        #expect(words(nil, 79) == "Refused by the server")
+        #expect(words(nil, 81) == "Request cancelled")
+        #expect(words(nil, 2) == "Failed: the CLI exited with status 2")
+    }
+
+    @Test func retryText() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let now = ServerStatus.date("2026-12-05T12:00:00Z")!
+        let later = ServerStatus.date("2026-12-05T14:05:00Z")!
+        #expect(RemoteRenewalWords.retryText(later, now: now, calendar: calendar, locale: Locale(identifier: "en_GB"))
+                == "Ask again after 14:05")
+        let tomorrow = ServerStatus.date("2026-12-06T09:30:00Z")!
+        let text = RemoteRenewalWords.retryText(tomorrow, now: now, calendar: calendar, locale: Locale(identifier: "en_GB"))
+        #expect(text.hasPrefix("Ask again after 06/12/2026") && text.hasSuffix("09:30"))
+    }
+}
+
+@MainActor
+struct RemoteRenewalControllerTests {
+    let fake = FakeCLI()
+
+    /// A store and the controller, wired as the app wires them.
+    func setUp() async -> (SessionStore, RemoteRenewalController) {
+        let store = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: fake.environment,
+                                 home: fake.dir.path)
+        let remote = RemoteRenewalController { store.resolveCLI() }
+        remote.pageReadDelay = 0.05
+        remote.refreshStatus = { await store.refresh() }
+        store.onStatusRead = { remote.statusRead($0) }
+        await remote.checkCapability(version: Version(0, 58, 0))
+        return (store, remote)
+    }
+
+    var renewCalls: [String] { fake.sessionCalls.filter { $0.contains(" renew ") && !$0.contains("--cancel") } }
+
+    @Test func startsOncePerSourceAndNotAfterAnOutcome() async {
+        fake.set(["FAKE_RENEW": "deny"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        #expect(remote.waiting == [a])
+        await remote.waitUntilIdle()
+        #expect(renewCalls == ["cli session renew --remote --server \(a) --wait --json"])
+        #expect(remote.row(for: store.servers[0]).line == "Denied on another device")
+        // The same credential is not asked for again, whatever the status
+        // says next.
+        await store.refresh()
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.outcome("denied"))))
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+        let row = remote.row(for: store.servers[0])
+        #expect(row.line == "Denied on another device" && row.isError)
+        #expect(row.ask == .available && row.askShown)
+        // A new credential (signed in again meanwhile) is a new source.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, credentialId: "crd_2", remote: Remote.enrolled)))
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 2)
+    }
+
+    @Test func onlyWhenItShould() async {
+        let (store, remote) = await setUp()
+        // Not expiring; expired over a day ago; not enrolled; an outcome
+        // recorded; a chain still being ended.
+        fake.setStatus(FakeCLI.status(
+            FakeCLI.server("https://ok.example.com", remote: Remote.enrolled),
+            FakeCLI.server("https://old.example.com", expiresIn: -30, expired: true, remote: Remote.enrolled),
+            FakeCLI.server("https://none.example.com", expiresIn: 1, expiring: true),
+            FakeCLI.server("https://denied.example.com", expiresIn: 1, expiring: true, remote: Remote.outcome("denied")),
+            FakeCLI.server("https://ending.example.com", expiresIn: 1, expiring: true, remote: Remote.chainEnd)))
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls.isEmpty)
+        // Expired within the grace window: asked.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: -2, expired: true, remote: Remote.enrolled)))
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls == ["cli session renew --remote --server \(a) --wait --json"])
+    }
+
+    @Test func resumesAPendingRequestAtStartUpOnly() async {
+        fake.set(["FAKE_RENEW": "approve"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls == ["cli session renew --remote --server \(a) --wait --json"])
+
+        // A request that shows up later (made elsewhere) is not taken over.
+        let other = FakeCLI()
+        other.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
+        let store2 = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: other.environment,
+                                  home: other.dir.path)
+        let remote2 = RemoteRenewalController { store2.resolveCLI() }
+        remote2.refreshStatus = { await store2.refresh() }
+        store2.onStatusRead = { remote2.statusRead($0) }
+        await remote2.checkCapability(version: Version(0, 58, 0))
+        await store2.refresh()
+        other.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+        await store2.refresh()
+        await remote2.waitUntilIdle()
+        #expect(other.sessionCalls.isEmpty)
+        // Its row still shows it, with Cancel and the page.
+        let row = remote2.row(for: store2.servers[0])
+        #expect(row.line == RemoteRenewalWords.waiting && row.link == page && row.cancel)
+    }
+
+    @Test func statusBeforeCapabilityStillResumes() async {
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+        let store = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: fake.environment,
+                                 home: fake.dir.path)
+        let remote = RemoteRenewalController { store.resolveCLI() }
+        remote.refreshStatus = { await store.refresh() }
+        store.onStatusRead = { remote.statusRead($0) }
+        await store.refresh()
+        #expect(fake.sessionCalls.isEmpty)
+        await remote.checkCapability(version: Version(0, 58, 0))
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+    }
+
+    @Test func oneRunAtATimeAndCancel() async {
+        fake.set(["FAKE_RENEW": "hang"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        #expect(remote.waiting == [a])
+        var row = remote.row(for: store.servers[0])
+        #expect(row.line == RemoteRenewalWords.waiting && row.cancel && row.working && row.ask == nil)
+        // The request was sent: the status names its page.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.pending)))
+        await store.refresh()
+        row = remote.row(for: store.servers[0])
+        #expect(row.link == page)
+        // No second run, asked for or not.
+        remote.askOnPhone(a)
+        await store.refresh()
+        #expect(renewCalls.count == 1)
+
+        fake.set(["FAKE_RENEW": "hang", "FAKE_CANCEL": "cancelled"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.outcome("cancelled"))))
+        await remote.cancel(a)
+        #expect(remote.waiting.isEmpty)
+        #expect(fake.sessionCalls.last == "cli session renew --remote --cancel --server \(a) --json")
+        row = remote.row(for: store.servers[0])
+        #expect(row.line == "Request cancelled" && !row.cancel)
+        #expect(row.ask == .available && row.askShown)
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+    }
+
+    @Test func cancelWithNothingWaiting() async {
+        fake.set(["FAKE_CANCEL": "none"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        await remote.cancel(a)
+        #expect(remote.reports[a]?.text == "No request was waiting")
+        #expect(remote.row(for: store.servers[0]).line == "No request was waiting")
+    }
+
+    @Test func askOnPhoneHonoursRetryAfter() async {
+        let soon = Date().addingTimeInterval(3600)
+        fake.set(["FAKE_RENEW": "refuse", "FAKE_RETRY_AFTER": iso(soon)])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.outcome("refused", retryAfter: iso(soon)))))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        var row = remote.row(for: store.servers[0])
+        #expect(row.line == "Refused by the server")
+        #expect(row.askShown)
+        guard case .notBefore(let date)? = row.ask else {
+            Issue.record("Ask on Phone should wait")
+            return
+        }
+        #expect(abs(date.timeIntervalSince(soon)) < 1)
+        remote.askOnPhone(a)
+        await remote.waitUntilIdle()
+        #expect(renewCalls.isEmpty)
+        // Once the time has passed it asks; the server's new retryAfter
+        // holds it back again.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.outcome("refused", retryAfter: iso(Date().addingTimeInterval(-60))))))
+        await store.refresh()
+        #expect(remote.row(for: store.servers[0]).ask == .available)
+        remote.askOnPhone(a)
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+        row = remote.row(for: store.servers[0])
+        #expect(row.line == "Refused by the server: asked again too soon after a denial")
+        if case .notBefore? = row.ask {} else { Issue.record("the report's retryAfter should hold Ask on Phone back") }
+    }
+
+    @Test func manualAskAndApproval() async {
+        fake.set(["FAKE_RENEW": "approve"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        var row = remote.row(for: store.servers[0])
+        // Enrolled and idle: in the menu, not on the row.
+        #expect(row.ask == .available && !row.askShown && row.line == nil && row.toggle == .on)
+        // Approved: the CLI stores a new credential.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, credentialId: "crd_2", remote: Remote.enrolled)))
+        remote.askOnPhone(a)
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+        row = remote.row(for: store.servers[0])
+        #expect(row.line == nil && remote.reports.isEmpty)
+    }
+
+    @Test func stillWaitingAfterTheRun() async {
+        fake.set(["FAKE_RENEW": "unreachable"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        await remote.waitUntilIdle()
+        let row = remote.row(for: store.servers[0])
+        #expect(row.line == RemoteRenewalWords.waiting && row.link == page && row.cancel)
+        #expect(row.notice == "Server unreachable: the request is kept")
+        #expect(row.ask == .available && row.askShown)
+        // Nothing runs again on its own.
+        await store.refresh()
+        await remote.waitUntilIdle()
+        #expect(renewCalls.count == 1)
+    }
+
+    @Test func enableConfirmOnPhone() async {
+        fake.set(["FAKE_ENABLE": "pending", "FAKE_ENABLE_WAIT": "hang"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        #expect(remote.row(for: store.servers[0]).toggle == .off)
+        await remote.setRemoteRenewal(true, for: a)
+        var row = remote.row(for: store.servers[0])
+        #expect(row.toggle == .confirming)
+        #expect(row.line == RemoteRenewalWords.confirming)
+        #expect(row.link == "\(a)/me/renewal-enrollments/enr_test")
+        // The waiting run has started by now; give it a moment to log.
+        for _ in 0..<100 where fake.sessionCalls.count < 2 { try? await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(fake.sessionCalls == [
+            "cli session remote-renewal enable --server \(a) --no-wait --json",
+            "cli session remote-renewal enable --server \(a) --json",
+        ])
+        // Off while confirming: stops waiting, then disables.
+        await remote.setRemoteRenewal(false, for: a)
+        await remote.waitUntilIdle()
+        #expect(fake.sessionCalls.last == "cli session remote-renewal disable --server \(a)")
+        row = remote.row(for: store.servers[0])
+        #expect(row.toggle == .off && row.line == nil && row.notice == nil)
+    }
+
+    @Test func enableConfirmedAndExpired() async {
+        fake.set(["FAKE_ENABLE": "pending", "FAKE_ENABLE_WAIT": "confirmed"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
+        await remote.enable(a)
+        await remote.waitUntilIdle()
+        var row = remote.row(for: store.servers[0])
+        #expect(row.toggle == .on && row.notice == nil && remote.enrollments.isEmpty)
+
+        fake.set(["FAKE_ENABLE": "pending", "FAKE_ENABLE_WAIT": "expired"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a)))
+        await remote.enable(a)
+        await remote.waitUntilIdle()
+        row = remote.row(for: store.servers[0])
+        #expect(row.toggle == .off && row.notice == "Remote renewal was not confirmed in time")
+    }
+
+    @Test func enableRefusals() async {
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        let cases: [([String: String], String)] = [
+            (["FAKE_ENABLE": "token-entry"], "This session came from a token: sign in at this Mac to use remote renewal"),
+            (["FAKE_ENABLE": "oidc-entry"], "This session came from an OIDC sign-in: sign in at this Mac to use remote renewal"),
+            (["FAKE_ENABLE": "no-sign-in-method"],
+             "This session has no sign-in method recorded (a token, or an older CLI): sign in again at this Mac first"),
+            (["FAKE_ENABLE": "chain-end-pending"], "An earlier sign-out is still finishing: clean up first"),
+            (["FAKE_ENABLE": "blocked"], "Remote renewal is blocked by an admin on this server"),
+            (["FAKE_ENABLE": "too-old"], "This server is too old for remote renewal"),
+            (["FAKE_AGENT_RUN": "1"], "Not available inside an agent-safe run"),
+        ]
+        for (variables, words) in cases {
+            fake.set(variables)
+            await remote.enable(a)
+            await remote.waitUntilIdle()
+            #expect(remote.row(for: store.servers[0]).notice == words, "\(variables)")
+            #expect(remote.enrollments.isEmpty)
+        }
+        // Already enrolled reads as on, without a notice.
+        fake.set(["FAKE_ENABLE": "already-enrolled"])
+        await remote.enable(a)
+        #expect(remote.notices[a] == nil)
+    }
+
+    @Test func disableFailures() async {
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        let cases: [([String: String], String?)] = [
+            ([:], nil),
+            (["FAKE_DISABLE": "unreachable"], "Server unreachable: remote renewal is unchanged"),
+            (["FAKE_DISABLE": "too-old"], "This server is too old for remote renewal"),
+            (["FAKE_DISABLE": "not-accepted"], "The stored session was not accepted: sign in again"),
+            (["FAKE_AGENT_RUN": "1"], "Not available inside an agent-safe run"),
+        ]
+        for (variables, words) in cases {
+            fake.set(variables)
+            await remote.disable(a)
+            #expect(remote.notices[a] == words, "\(variables)")
+        }
+        #expect(fake.sessionCalls.allSatisfy { $0 == "cli session remote-renewal disable --server \(a)" })
+    }
+
+    @Test func chainEndPendingAndCleanUp() async {
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.chainEnd)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        var row = remote.row(for: store.servers[0])
+        #expect(row.line == "Finishing sign-out when the server is reachable")
+        #expect(row.cleanUp && !row.isError && row.ask == nil)
+        fake.set(["FAKE_CLEANUP": "unreachable"])
+        await remote.cleanUp(a)
+        #expect(fake.sessionCalls == ["cli session cleanup --json"])
+        row = remote.row(for: store.servers[0])
+        #expect(row.notice == "Not finished yet: the server is still unreachable" && row.cleanUp)
+        fake.set(["FAKE_CLEANUP": "ok"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true)))
+        await remote.cleanUp(a)
+        row = remote.row(for: store.servers[0])
+        #expect(row.notice == nil && row.line == nil && !row.cleanUp)
+    }
+
+    @Test func olderCLIHidesEverything() async {
+        fake.set(["FAKE_NO_REMOTE": "1"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.pending)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        #expect(remote.capability == .none)
+        #expect(remote.row(for: store.servers[0]) == .hidden)
+        remote.askOnPhone(a)
+        await remote.enable(a)
+        await remote.cancel(a)
+        await remote.cleanUp(a)
+        await remote.waitUntilIdle()
+        #expect(fake.sessionCalls.isEmpty)
+        #expect(fake.calls.contains("cli help session"))
+        // Asked once per CLI version.
+        await remote.checkCapability(version: Version(0, 58, 0))
+        #expect(fake.calls.filter { $0 == "cli help session" }.count == 1)
+        // No version (the CLI did not answer): hidden too.
+        await remote.checkCapability(version: nil)
+        #expect(remote.capability == .none)
+    }
+
+    @Test func quittingStopsTheRunQuietly() async {
+        fake.set(["FAKE_RENEW": "hang"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.enrolled)))
+        let (store, remote) = await setUp()
+        await store.refresh()
+        #expect(remote.waiting == [a])
+        remote.stopAll()
+        await remote.waitUntilIdle()
+        #expect(remote.waiting.isEmpty && remote.reports.isEmpty)
+    }
+}

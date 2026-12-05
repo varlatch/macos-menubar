@@ -10,7 +10,9 @@ import VarlatchKit
 /// `notifyutil -p com.varlatch.menubar.debug.<name>` for these names:
 /// dump-state, open-panel, settings, refresh, and these actions on the
 /// first server shown (or the one "Log In" would use): sign-in, device,
-/// cancel, verify, logout; quit; and check-releases (when the once-an-hour
+/// cancel, verify, logout, and for remote renewal ask-on-phone,
+/// cancel-remote-renewal, open-remote-renewal-page, remote-renewal-on,
+/// remote-renewal-off, clean-up; quit; and check-releases (when the once-an-hour
 /// rule allows), install-cli (opens Terminal), check-app-update, and
 /// restart (only with a newer copy installed).
 @MainActor
@@ -43,6 +45,12 @@ enum DebugHooks {
             "install-cli": { AppController.shared.installCLI() },
             "check-app-update": { AppController.shared.checkInstalledUpdate() },
             "restart": { AppController.shared.restartToUpdate() },
+            "ask-on-phone": { firstServer.map(AppController.shared.askOnPhone) },
+            "cancel-remote-renewal": { firstServer.map(AppController.shared.cancelRemoteRenewal) },
+            "open-remote-renewal-page": { firstServer.map(AppController.shared.openRemoteRenewalPage) },
+            "remote-renewal-on": { firstServer.map { AppController.shared.setRemoteRenewal(true, for: $0) } },
+            "remote-renewal-off": { firstServer.map { AppController.shared.setRemoteRenewal(false, for: $0) } },
+            "clean-up": { firstServer.map(AppController.shared.cleanUpRemoteRenewal) },
         ]
         for (name, action) in actions {
             var token: Int32 = 0
@@ -55,6 +63,7 @@ enum DebugHooks {
         for publisher in [AppController.shared.store.objectWillChange.eraseToAnyPublisher(),
                           AppController.shared.signIn.objectWillChange.eraseToAnyPublisher(),
                           AppController.shared.browser.objectWillChange.eraseToAnyPublisher(),
+                          AppController.shared.remote.objectWillChange.eraseToAnyPublisher(),
                           AppController.shared.objectWillChange.eraseToAnyPublisher()] {
             publisher
                 .receive(on: RunLoop.main)
@@ -114,6 +123,16 @@ enum DebugHooks {
             },
             "browserHiddenProfiles": controller.browser.hidden.pairs.count,
             "deviceSignIn": controller.deviceSignIn,
+            // Remote renewal: what each row shows; a page link only as
+            // "held".
+            "remoteRenewalCapability": "\(controller.remote.capability)",
+            "remoteRenewal": store.servers.map { server -> String in
+                let row = controller.remote.row(for: server, now: now)
+                return "\(server.server): line=\(row.line ?? "none") link=\(row.link == nil ? "none" : "held") "
+                    + "cancel=\(row.cancel) ask=\(row.ask.map { "\($0)" } ?? "none") askShown=\(row.askShown) "
+                    + "cleanUp=\(row.cleanUp) toggle=\(row.toggle.map { "\($0)" } ?? "none") "
+                    + "working=\(row.working) notice=\(row.notice ?? "none")"
+            },
             "cliInstall": controller.cliInstall.map { "\($0)" } ?? "",
             "availableRelease": controller.availableRelease?.description ?? "",
             "runningApp": controller.runningApp.map { "\($0.displayVersion) at \($0.path)" } ?? "",

@@ -39,6 +39,10 @@ public struct ServerStatus: Decodable, Equatable, Identifiable, Sendable {
     public var reportsExpiring: Bool
     /// From `status --probe --json` only.
     public var probe: Probe?
+    /// Remote renewal (ADR-0074). The CLI leaves the field out when there
+    /// is nothing to report, and older CLIs never print it: both read as
+    /// `RemoteRenewalStatus.none`.
+    public var remoteRenewal: RemoteRenewalStatus
 
     public var id: String { server }
 
@@ -65,7 +69,7 @@ public struct ServerStatus: Decodable, Equatable, Identifiable, Sendable {
 
     public init(server: String, name: String? = nil, issuedAt: Date? = nil, expiresAt: Date? = nil,
                 credentialId: String? = nil, expired: Bool? = nil, expiring: Bool? = nil,
-                reportsExpiring: Bool = true, probe: Probe? = nil) {
+                reportsExpiring: Bool = true, probe: Probe? = nil, remoteRenewal: RemoteRenewalStatus = .none) {
         self.server = server
         self.name = name
         self.issuedAt = issuedAt
@@ -75,6 +79,7 @@ public struct ServerStatus: Decodable, Equatable, Identifiable, Sendable {
         self.expiring = expiring
         self.reportsExpiring = reportsExpiring
         self.probe = probe
+        self.remoteRenewal = remoteRenewal
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,10 +93,11 @@ public struct ServerStatus: Decodable, Equatable, Identifiable, Sendable {
         reportsExpiring = c.contains(.expiring)
         expiring = try? c.decodeIfPresent(Bool.self, forKey: .expiring)
         probe = try? c.decodeIfPresent(Probe.self, forKey: .probe)
+        remoteRenewal = (try? c.decodeIfPresent(RemoteRenewalStatus.self, forKey: .remoteRenewal)) ?? .none
     }
 
     enum CodingKeys: String, CodingKey {
-        case server, name, issuedAt, expiresAt, credentialId, expired, expiring, probe
+        case server, name, issuedAt, expiresAt, credentialId, expired, expiring, probe, remoteRenewal
     }
 
     /// ISO 8601, with or without fractional seconds; nil for anything else.

@@ -52,6 +52,11 @@ struct FakeCLI {
         try? String(contentsOf: dir.appendingPathComponent("enroll-link"), encoding: .utf8)
     }
 
+    /// The `session` commands run, without `help session`.
+    var sessionCalls: [String] {
+        calls.filter { $0.hasPrefix("cli session ") }
+    }
+
     var calls: [String] {
         let text = (try? String(contentsOf: dir.appendingPathComponent("calls.log"), encoding: .utf8)) ?? ""
         return text.split(separator: "\n").map(String.init)
@@ -61,14 +66,18 @@ struct FakeCLI {
         #"{"version":1,"servers":["# + servers.joined(separator: ",") + #"],"repo":null}"#
     }
 
+    /// A server entry; `remote` is its `remoteRenewal` object, left out
+    /// when nil, as the CLI leaves it out.
     static func server(_ url: String, expiresIn hours: Double = 10, lifetime: Double = 12,
-                       expiring: Bool? = false, expired: Bool = false) -> String {
+                       expiring: Bool? = false, expired: Bool = false, credentialId: String = "crd_x",
+                       remote: String? = nil) -> String {
         let now = Date()
         let expires = now.addingTimeInterval(hours * 3600)
         let issued = expires.addingTimeInterval(-lifetime * 3600)
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let expiringField = expiring.map { #","expiring":\#($0)"# } ?? ""
-        return #"{"server":"\#(url)","name":null,"issuedAt":"\#(f.string(from: issued))","expiresAt":"\#(f.string(from: expires))","credentialId":"crd_x","expired":\#(expired)\#(expiringField)}"#
+        let remoteField = remote.map { #","remoteRenewal":\#($0)"# } ?? ""
+        return #"{"server":"\#(url)","name":null,"issuedAt":"\#(f.string(from: issued))","expiresAt":"\#(f.string(from: expires))","credentialId":"\#(credentialId)","expired":\#(expired)\#(expiringField)\#(remoteField)}"#
     }
 }

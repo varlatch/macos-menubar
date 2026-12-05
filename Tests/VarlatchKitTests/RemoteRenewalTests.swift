@@ -162,6 +162,18 @@ struct RemoteRenewalControllerTests {
 
     var renewCalls: [String] { fake.sessionCalls.filter { $0.contains(" renew ") && !$0.contains("--cancel") } }
 
+    /// Waits for what the controller does after a run (it reads the status
+    /// again, which can start another run): true once `condition` holds,
+    /// false after `seconds`. For slow machines; never a fixed delay.
+    func eventually(_ seconds: Double = 20, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
+    }
+
     @Test func startsOncePerSourceAndNotAfterAnOutcome() async {
         fake.set(["FAKE_RENEW": "deny"])
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.enrolled)))
@@ -184,6 +196,7 @@ struct RemoteRenewalControllerTests {
         // A new credential (signed in again meanwhile) is a new source.
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, credentialId: "crd_2", remote: Remote.enrolled)))
         await store.refresh()
+        #expect(await eventually { renewCalls.count == 2 })
         await remote.waitUntilIdle()
         #expect(renewCalls.count == 2)
     }
@@ -332,6 +345,8 @@ struct RemoteRenewalControllerTests {
         remote.askOnPhone(a)
         await remote.waitUntilIdle()
         #expect(renewCalls.count == 1)
+        // The report goes once the new credential is read.
+        #expect(await eventually { remote.reports.isEmpty && store.servers.first?.credentialId == "crd_2" })
         row = remote.row(for: store.servers[0])
         #expect(row.line == nil && remote.reports.isEmpty)
     }

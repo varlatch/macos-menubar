@@ -134,6 +134,8 @@ public final class RemoteRenewalController: ObservableObject {
     private var statusSeen = false
     private var startupDone = false
     private var quitting = false
+    /// Status reads this controller asked for that have not finished.
+    private var reads = 0
 
     public init(cli: @escaping @MainActor () -> CLIInvocation?) {
         self.cli = cli
@@ -247,7 +249,7 @@ public final class RemoteRenewalController: ObservableObject {
             // The request is sent by then: the status names its page.
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, self.runs[address] === process else { return }
-            await self.refreshStatus?()
+            await self.readStatusAgain()
         }
         Task { [weak self] in
             let result = await process.wait()
@@ -258,7 +260,7 @@ public final class RemoteRenewalController: ObservableObject {
             if !result.signaled || result.timedOut {
                 self.reports[address] = .from(result, credentialId: credentialId)
             }
-            await self.refreshStatus?()
+            await self.readStatusAgain()
         }
     }
 
@@ -281,7 +283,7 @@ public final class RemoteRenewalController: ObservableObject {
                                           environment: cli.environment, timeout: commandTimeout)
         reports[address] = .from(result, credentialId: credentialId)
         busy[address] = nil
-        await refreshStatus?()
+        await readStatusAgain()
     }
 
     /// The **Remote Renewal** switch.
@@ -305,7 +307,7 @@ public final class RemoteRenewalController: ObservableObject {
         } else if let text = report.text {
             notices[address] = text
         }
-        await refreshStatus?()
+        await readStatusAgain()
     }
 
     private func waitForEnrollment(_ address: String, expiresAt: Date?) {
@@ -325,7 +327,7 @@ public final class RemoteRenewalController: ObservableObject {
             if !result.signaled || result.timedOut, let text = EnrollmentReport.from(result).text {
                 self.notices[address] = text
             }
-            await self.refreshStatus?()
+            await self.readStatusAgain()
         }
     }
 
@@ -345,7 +347,7 @@ public final class RemoteRenewalController: ObservableObject {
                                           environment: cli.environment, timeout: commandTimeout)
         busy[address] = nil
         if let text = RemoteRenewalWords.disable(result) { notices[address] = text }
-        await refreshStatus?()
+        await readStatusAgain()
     }
 
     /// **Clean Up Now**: `session cleanup`, which retries ending every
@@ -358,7 +360,16 @@ public final class RemoteRenewalController: ObservableObject {
                                           timeout: cleanupTimeout)
         busy[address] = nil
         if let text = RemoteRenewalWords.cleanup(result) { notices[address] = text }
+        await readStatusAgain()
+    }
+
+    /// Reads `status --json` again after a command. Counted, so
+    /// `waitUntilIdle` also waits for the read and what it starts: a read
+    /// asked for while another one runs returns before it happens.
+    private func readStatusAgain() async {
+        reads += 1
         await refreshStatus?()
+        reads -= 1
     }
 
     /// The app is quitting: no run it started outlives it. A waiting
@@ -369,11 +380,12 @@ public final class RemoteRenewalController: ObservableObject {
         for process in enrollRuns.values { process.terminate() }
     }
 
-    /// Until every run under way has ended (for tests).
+    /// Until every run under way has ended and the status reads it asked
+    /// for are done (for tests).
     public func waitUntilIdle() async {
         while true {
             let open = Array(runs.values) + Array(enrollRuns.values)
-            if open.isEmpty, busy.isEmpty { return }
+            if open.isEmpty, busy.isEmpty, reads == 0 { return }
             for process in open { _ = await process.wait() }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }

@@ -25,6 +25,29 @@
 #   FAKE_NO_BROWSER   set: act like a CLI from before `browser`
 #   FAKE_LIST_RC      `browser list`'s exit status (default 0)
 #   FAKE_SET_FAIL     set: `browser set` and `unset` are refused
+#
+# Remote renewal (`session`; every run also leaves its arguments in
+# calls.log):
+#
+#   FAKE_NO_REMOTE    set: act like a CLI from before `session`
+#   FAKE_AGENT_RUN    set: every `session` command is refused as inside an
+#                     agent-safe run (exit 78)
+#   FAKE_RENEW        how `session renew --remote --wait --json` ends:
+#                     approve (default) | pending | deny | expire | cancel |
+#                     refuse | chain-ended | unreachable | other-process |
+#                     crash (exit 3, no JSON) | hang
+#   FAKE_RENEW_SLEEP  seconds it waits first (default 0)
+#   FAKE_RULE         a refusal's rule (refuse; default cooldown)
+#   FAKE_RETRY_AFTER  a refusal's retryAfter (default none)
+#   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | none | approved
+#   FAKE_ENABLE       how `remote-renewal enable --no-wait --json` ends:
+#                     pending (default) | confirmed | already-enrolled |
+#                     a refusal reason (token-entry, oidc-entry,
+#                     no-sign-in-method, ...) | blocked | too-old
+#   FAKE_ENABLE_WAIT  how the waiting `enable --json` ends: confirmed
+#                     (default) | expired | cancelled | hang
+#   FAKE_DISABLE      ok (default) | unreachable | too-old | not-accepted
+#   FAKE_CLEANUP      ok (default) | unreachable
 dir=${FAKE_VARLATCH_DIR:-$HOME}
 # shellcheck source=/dev/null
 [ -f "$dir/fake.env" ] && . "$dir/fake.env"
@@ -40,6 +63,15 @@ case "${1:-}" in
   --version) echo "varlatch ${FAKE_VERSION:-0.15.1} (migration 26)"; exit 0 ;;
   --help) echo "Usage: varlatch <command>"; exit 0 ;;
   help)
+    if [ "${2:-}" = session ] && [ -z "${FAKE_NO_REMOTE:-}" ]; then
+      echo "Usage:"
+      echo "  varlatch session renew --remote [--server <url>] [--wait] [--cancel] [--json]"
+      echo "               (asks another signed-in device to approve a renewed session for this machine)"
+      echo "  varlatch session remote-renewal enable [--server <url>] [--no-wait] [--json]"
+      echo "  varlatch session remote-renewal disable [--server <url>]"
+      echo "  varlatch session cleanup [--json]"
+      exit 0
+    fi
     if [ "${2:-}" = browser ] && [ -z "${FAKE_NO_BROWSER:-}" ]; then
       echo "Usage:"
       echo "  varlatch browser list [--json]"
@@ -130,6 +162,90 @@ case "${1:-}" in
       exit 1
     fi
     echo "$server: credential revoked and removed."
+    exit 0 ;;
+  session)
+    if [ -n "${FAKE_NO_REMOTE:-}" ]; then
+      echo "varlatch: unknown command session" >&2
+      exit 64
+    fi
+    if [ -n "${FAKE_AGENT_RUN:-}" ]; then
+      echo "varlatch session: not inside agent-safe run r1: a session's remote renewal is the person's, at this machine. Nothing was read or sent." >&2
+      exit 78
+    fi
+    flags=" $* "
+    page="${server:-https://vl.example.com}/me/renewals/rnw_test"
+    # One --json document as the CLI prints it: indented, version first.
+    renewal() { # outcome rule retryAfter message exit
+      local rule=null retry=null url=null
+      [ -n "$2" ] && rule="\"$2\""
+      [ -n "$3" ] && retry="\"$3\""
+      [ "$1" != none ] && [ "$1" != not-enrolled ] && url="\"$page\""
+      printf '{\n  "version": 1,\n  "server": "%s",\n  "outcome": "%s",\n  "requestId": "rnw_test",\n  "url": %s,\n  "expiresAt": null,\n  "credentialExpiresAt": null,\n  "rule": %s,\n  "retryAfter": %s,\n  "message": "%s"\n}\n' \
+        "$server" "$1" "$url" "$rule" "$retry" "$4"
+      exit "$5"
+    }
+    enrollment() { # status url rule message exit
+      local url=null rule=null
+      [ -n "$2" ] && url="\"$2\""
+      [ -n "$3" ] && rule="\"$3\""
+      printf '{\n  "version": 1,\n  "server": "%s",\n  "status": "%s",\n  "url": %s,\n  "expiresAt": null,\n  "rule": %s,\n  "message": "%s"\n}\n' \
+        "$server" "$1" "$url" "$rule" "$4"
+      exit "$5"
+    }
+    case "${2:-} ${3:-}" in
+      "renew "*)
+        if [[ "$flags" == *" --cancel "* ]]; then
+          case "${FAKE_CANCEL:-cancelled}" in
+            none) renewal none "" "" "No remote renewal request is outstanding." 1 ;;
+            approved) renewal approved "" "" "Renewed session stored." 0 ;;
+            *) renewal cancelled "" "" "The renewal request was cancelled." 81 ;;
+          esac
+        fi
+        sleep "${FAKE_RENEW_SLEEP:-0}"
+        case "${FAKE_RENEW:-approve}" in
+          approve) renewal approved "" "" "Renewed session stored." 0 ;;
+          pending) renewal pending "" "" "The renewal request is still waiting for approval." 75 ;;
+          deny) renewal denied "" "" "The renewal request was denied." 77 ;;
+          expire) renewal expired "" "" "The renewal request expired before anyone answered it." 80 ;;
+          cancel) renewal cancelled "" "" "The renewal request was cancelled." 81 ;;
+          refuse) renewal refused "${FAKE_RULE:-cooldown}" "${FAKE_RETRY_AFTER:-}" "The server refused the renewal request." 79 ;;
+          chain-ended) renewal chain-ended "" "" "This machine's session was ended; sign in at this machine again." 79 ;;
+          unreachable) renewal unreachable "" "" "The server cannot be reached; the request is kept." 69 ;;
+          other-process) renewal "" "" "" "Another varlatch process is handling the renewal request." 75 ;;
+          crash) echo "varlatch: something unexpected" >&2; echo "panic: at line 3" >&2; exit 3 ;;
+          hang) exec sleep 600 ;;
+        esac ;;
+      "remote-renewal enable")
+        if [[ "$flags" == *" --no-wait "* ]]; then
+          case "${FAKE_ENABLE:-pending}" in
+            pending) enrollment pending "${server}/me/renewal-enrollments/enr_test" "" "Confirm remote renewal." 0 ;;
+            confirmed) enrollment confirmed "" "" "Remote renewal is on." 0 ;;
+            already-enrolled) enrollment already-enrolled "" "" "This machine is already enrolled." 0 ;;
+            blocked) enrollment refused "" blocked "The server refused to enroll this machine (blocked)." 79 ;;
+            too-old) enrollment refused "" "" "The server refused to enroll this machine (the server names no installation id (GET /v1/meta): it is too old for remote renewal)." 79 ;;
+            *) enrollment "$FAKE_ENABLE" "" "" "Refused." 79 ;;
+          esac
+        fi
+        case "${FAKE_ENABLE_WAIT:-confirmed}" in
+          confirmed) enrollment confirmed "" "" "Remote renewal is on." 0 ;;
+          expired) enrollment expired "" "" "The enrollment expired before it was confirmed." 80 ;;
+          cancelled) enrollment cancelled "" "" "The enrollment was cancelled." 81 ;;
+          hang) exec sleep 600 ;;
+        esac ;;
+      "remote-renewal disable")
+        case "${FAKE_DISABLE:-ok}" in
+          ok) echo "Remote renewal is off for this machine's session on $server; pending requests are closed." ;;
+          unreachable) echo "$server cannot be reached (connection refused); remote renewal is unchanged." >&2; exit 69 ;;
+          too-old) echo "$server does not support remote renewal: it is older than this CLI." >&2; exit 1 ;;
+          not-accepted) echo "The stored credential for $server was not accepted; sign in again." >&2; exit 77 ;;
+        esac
+        exit 0 ;;
+      "cleanup "*)
+        printf '{\n  "version": 1,\n  "servers": []\n}\n'
+        [ "${FAKE_CLEANUP:-ok}" = unreachable ] && exit 69
+        exit 0 ;;
+      *) echo "varlatch session: unknown subcommand" >&2; exit 64 ;;
+    esac
     exit 0 ;;
   login) ;;
   *) echo "varlatch: unknown command ${1:-}" >&2; exit 64 ;;

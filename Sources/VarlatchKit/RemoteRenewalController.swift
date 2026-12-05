@@ -1,0 +1,461 @@
+import Combine
+import Foundation
+
+/// Renewing a session from another device, such as a phone (Varlatch
+/// ADR-0074), through the CLI only: the app never talks to a server.
+///
+/// It reads what `status --json` already says (`remoteRenewal`) and runs
+/// `varlatch session renew --remote --wait --json`:
+/// - at start-up, for a request still waiting, to finish it;
+/// - otherwise once per stored credential, on its own, when the session is
+///   expiring or expired less than 24 hours ago, the machine is enrolled
+///   and no request was made for that credential yet (`lastOutcome` is the
+///   CLI's record of it; the app keeps no record of its own on disk);
+/// - and when the person asks (**Ask on Phone**).
+///
+/// After a denial, an expiry, a cancel or a refusal it never asks again on
+/// its own. With a CLI that has no `session renew --remote`, everything
+/// here stays hidden and nothing runs.
+@MainActor
+public final class RemoteRenewalController: ObservableObject {
+    /// What the installed CLI's `session` commands can do.
+    public struct Capability: Equatable, Sendable {
+        /// `session renew --remote`: without it, everything is hidden.
+        public var renew = false
+        /// `session renew --remote --cancel`.
+        public var cancel = false
+        /// `session remote-renewal enable|disable`.
+        public var enroll = false
+        /// `session cleanup`.
+        public var cleanup = false
+
+        public static let none = Capability()
+
+        public init(renew: Bool = false, cancel: Bool = false, enroll: Bool = false, cleanup: Bool = false) {
+            self.renew = renew
+            self.cancel = cancel
+            self.enroll = enroll
+            self.cleanup = cleanup
+        }
+
+        /// From `varlatch help session`.
+        public static func parse(help: String) -> Capability {
+            var c = Capability()
+            var enable = false, disable = false
+            for line in help.split(whereSeparator: \.isNewline) {
+                if line.contains("varlatch session renew"), line.contains("--remote") {
+                    c.renew = true
+                    if line.contains("--cancel") { c.cancel = true }
+                }
+                if line.contains("varlatch session remote-renewal enable") { enable = true }
+                if line.contains("varlatch session remote-renewal disable") { disable = true }
+                if line.contains("varlatch session cleanup") { c.cleanup = true }
+            }
+            c.enroll = enable && disable
+            return c.renew ? c : .none
+        }
+    }
+
+    /// A short command under way for a server.
+    public enum Busy: Equatable, Sendable { case cancelling, enabling, disabling, cleaningUp }
+
+    /// An enrollment waiting for the person's confirmation.
+    public struct Enrollment: Equatable, Sendable {
+        public var url: String
+        public var expiresAt: Date?
+    }
+
+    /// What a server's row shows for remote renewal.
+    public struct Row: Equatable, Sendable {
+        public enum Toggle: Equatable, Sendable { case on, off, confirming }
+        public enum Ask: Equatable, Sendable {
+            case available
+            /// Not before this time ("Ask again after 14:05").
+            case notBefore(Date)
+        }
+
+        /// The state in plain words; nil shows nothing.
+        public var line: String?
+        /// The page a click on the line opens: a waiting request's, or the
+        /// enrollment's confirmation page.
+        public var link: String?
+        /// The line reports something that went wrong.
+        public var isError = false
+        /// A second line: how the last attempt ended while a request is
+        /// still waiting, or why a toggle or clean-up did not work.
+        public var notice: String?
+        public var cancel = false
+        /// **Ask on Phone**, in the row's menu.
+        public var ask: Ask?
+        /// **Ask on Phone** as a button on the row too, after an outcome.
+        public var askShown = false
+        public var cleanUp = false
+        /// The **Remote Renewal** switch; nil when the CLI cannot change it.
+        public var toggle: Toggle?
+        /// A command for this server is under way.
+        public var working = false
+
+        public static let hidden = Row()
+    }
+
+    @Published public private(set) var capability = Capability.none
+    /// Servers with a `--wait` run under way.
+    @Published public private(set) var waiting: Set<String> = []
+    @Published public private(set) var busy: [String: Busy] = [:]
+    /// How the last run this app made for a server ended, while the same
+    /// credential is stored.
+    @Published public private(set) var reports: [String: RemoteRenewalReport] = [:]
+    @Published public private(set) var enrollments: [String: Enrollment] = [:]
+    /// Why the last toggle or clean-up did not work, per server.
+    @Published public private(set) var notices: [String: String] = [:]
+
+    /// Reads `status --json` again; the store then calls `statusRead`.
+    public var refreshStatus: (@MainActor () async -> Void)?
+
+    /// `--wait` waits up to 10 minutes from the request, plus the CLI's own
+    /// server contacts.
+    public var waitTimeout: TimeInterval = 13 * 60
+    public var commandTimeout: TimeInterval = 60
+    public var cleanupTimeout: TimeInterval = 120
+    /// After a run starts, the status is read again once, for the request's
+    /// page.
+    public var pageReadDelay: TimeInterval = 3
+
+    private let cli: @MainActor () -> CLIInvocation?
+    private var capabilities: [String: Capability] = [:]
+    private var asking: [String: Task<Capability?, Never>] = [:]
+    private var capabilityKey: String?
+    private var runs: [String: CLIProcess] = [:]
+    private var enrollRuns: [String: CLIProcess] = [:]
+    /// The stored credentials already asked for on the app's own, this run
+    /// of the app only: the CLI's journal is the lasting record.
+    private var asked: Set<String> = []
+    private var servers: [ServerStatus] = []
+    private var statusSeen = false
+    private var startupDone = false
+    private var quitting = false
+    /// Status reads this controller asked for that have not finished.
+    private var reads = 0
+
+    public init(cli: @escaping @MainActor () -> CLIInvocation?) {
+        self.cli = cli
+    }
+
+    // MARK: Whether the CLI has it
+
+    /// Asks the CLI once per path and version, with `help session`.
+    public func checkCapability(version: Version?) async {
+        guard let version, let cli = cli() else {
+            capabilityKey = nil
+            setCapability(.none)
+            return
+        }
+        let key = cli.path + "\n" + version.description
+        capabilityKey = key
+        if let known = capabilities[key] {
+            setCapability(known)
+            return
+        }
+        let task: Task<Capability?, Never>
+        if let running = asking[key] {
+            task = running
+        } else {
+            let timeout = commandTimeout
+            task = Task {
+                let result = await CLIProcess.run(cli.path, ["help", "session"], environment: cli.environment, timeout: timeout)
+                // A timeout or a failed start is not an answer: asked again next time.
+                guard result.launchError == nil, !result.timedOut else { return nil }
+                return Capability.parse(help: result.stdout + "\n" + result.stderr)
+            }
+            asking[key] = task
+        }
+        let answer = await task.value
+        asking[key] = nil
+        if let answer { capabilities[key] = answer }
+        guard capabilityKey == key else { return }
+        setCapability(answer ?? .none)
+    }
+
+    private func setCapability(_ value: Capability) {
+        if capability != value { capability = value }
+        evaluate()
+    }
+
+    // MARK: Reading the status
+
+    /// Each `status --json` read (the servers shown): drops what belongs to
+    /// a credential no longer stored, then starts what should start.
+    public func statusRead(_ servers: [ServerStatus], now: Date = Date()) {
+        self.servers = servers
+        statusSeen = true
+        let keptReports = reports.filter { entry in
+            servers.contains { $0.server == entry.key && $0.credentialId == entry.value.credentialId }
+        }
+        if keptReports != reports { reports = keptReports }
+        let keptNotices = notices.filter { entry in servers.contains { $0.server == entry.key } }
+        if keptNotices != notices { notices = keptNotices }
+        evaluate(now: now)
+    }
+
+    private func evaluate(now: Date = Date()) {
+        guard capability.renew, statusSeen, !quitting else { return }
+        for server in servers {
+            guard runs[server.server] == nil, busy[server.server] == nil else { continue }
+            let key = Self.key(server)
+            let remote = server.remoteRenewal
+            if !startupDone, remote.pending != nil {
+                // Finish what was asked before the app started.
+                asked.insert(key)
+                startWait(server)
+            } else if remote.enrolled, remote.pending == nil, remote.lastOutcome == nil, !remote.chainEndPending,
+                      server.inRemoteRenewalWindow(now: now), !asked.contains(key) {
+                asked.insert(key)
+                startWait(server)
+            }
+        }
+        startupDone = true
+    }
+
+    private static func key(_ server: ServerStatus) -> String {
+        server.server + "\n" + (server.credentialId ?? "")
+    }
+
+    // MARK: Actions
+
+    /// **Ask on Phone**: a request made by hand, or the waiting one checked
+    /// again. Not while a run is under way, nor before `retryAfter`.
+    public func askOnPhone(_ address: String, now: Date = Date()) {
+        guard capability.renew, !quitting, runs[address] == nil, busy[address] == nil,
+              let server = servers.first(where: { $0.server == address }) else { return }
+        if let after = retryAfter(for: server), after > now { return }
+        asked.insert(Self.key(server))
+        startWait(server)
+    }
+
+    private func startWait(_ server: ServerStatus) {
+        guard let cli = cli() else { return }
+        let address = server.server
+        let credentialId = server.credentialId
+        let process = CLIProcess(executable: cli.path,
+                                 arguments: ["session", "renew", "--remote", "--server", address, "--wait", "--json"],
+                                 environment: cli.environment)
+        runs[address] = process
+        waiting.insert(address)
+        reports[address] = nil
+        notices[address] = nil
+        process.start(timeout: waitTimeout)
+        let delay = pageReadDelay
+        Task { [weak self] in
+            // The request is sent by then: the status names its page.
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, self.runs[address] === process else { return }
+            await self.readStatusAgain()
+        }
+        Task { [weak self] in
+            let result = await process.wait()
+            guard let self, self.runs[address] === process else { return }
+            self.runs[address] = nil
+            self.waiting.remove(address)
+            // Stopped by the app (quitting) says nothing.
+            if !result.signaled || result.timedOut {
+                self.reports[address] = .from(result, credentialId: credentialId)
+            }
+            await self.readStatusAgain()
+        }
+    }
+
+    /// **Cancel**: stops the `--wait` run, then cancels the request.
+    public func cancel(_ address: String) async {
+        guard capability.renew, busy[address] == nil else { return }
+        let credentialId = servers.first { $0.server == address }?.credentialId
+        busy[address] = .cancelling
+        if let process = runs[address] {
+            runs[address] = nil
+            waiting.remove(address)
+            process.terminate()
+            _ = await process.wait()
+        }
+        guard let cli = cli() else {
+            busy[address] = nil
+            return
+        }
+        let result = await CLIProcess.run(cli.path, ["session", "renew", "--remote", "--cancel", "--server", address, "--json"],
+                                          environment: cli.environment, timeout: commandTimeout)
+        reports[address] = .from(result, credentialId: credentialId)
+        busy[address] = nil
+        await readStatusAgain()
+    }
+
+    /// The **Remote Renewal** switch.
+    public func setRemoteRenewal(_ on: Bool, for address: String) async {
+        if on { await enable(address) } else { await disable(address) }
+    }
+
+    /// `remote-renewal enable --no-wait --json` for the confirmation page,
+    /// then `enable --json` waits for the confirmation in the background.
+    public func enable(_ address: String) async {
+        guard capability.enroll, !quitting, busy[address] == nil, enrollRuns[address] == nil, let cli = cli() else { return }
+        busy[address] = .enabling
+        notices[address] = nil
+        let result = await CLIProcess.run(cli.path, ["session", "remote-renewal", "enable", "--server", address, "--no-wait", "--json"],
+                                          environment: cli.environment, timeout: commandTimeout)
+        let report = EnrollmentReport.from(result)
+        busy[address] = nil
+        if report.isPending, let url = report.url {
+            enrollments[address] = Enrollment(url: url, expiresAt: report.expiresAt)
+            waitForEnrollment(address, expiresAt: report.expiresAt)
+        } else if let text = report.text {
+            notices[address] = text
+        }
+        await readStatusAgain()
+    }
+
+    private func waitForEnrollment(_ address: String, expiresAt: Date?) {
+        guard let cli = cli() else { return }
+        let process = CLIProcess(executable: cli.path,
+                                 arguments: ["session", "remote-renewal", "enable", "--server", address, "--json"],
+                                 environment: cli.environment)
+        enrollRuns[address] = process
+        // The CLI waits until the enrollment expires; a little longer here.
+        let left = expiresAt.map { $0.timeIntervalSinceNow } ?? 10 * 60
+        process.start(timeout: min(max(left, 0) + 120, 30 * 60))
+        Task { [weak self] in
+            let result = await process.wait()
+            guard let self, self.enrollRuns[address] === process else { return }
+            self.enrollRuns[address] = nil
+            self.enrollments[address] = nil
+            if !result.signaled || result.timedOut, let text = EnrollmentReport.from(result).text {
+                self.notices[address] = text
+            }
+            await self.readStatusAgain()
+        }
+    }
+
+    /// `remote-renewal disable`: no more requests for this session. Stops
+    /// waiting for an enrollment's confirmation first.
+    public func disable(_ address: String) async {
+        guard capability.enroll, busy[address] == nil, let cli = cli() else { return }
+        if let process = enrollRuns[address] {
+            enrollRuns[address] = nil
+            enrollments[address] = nil
+            process.terminate()
+            _ = await process.wait()
+        }
+        busy[address] = .disabling
+        notices[address] = nil
+        let result = await CLIProcess.run(cli.path, ["session", "remote-renewal", "disable", "--server", address],
+                                          environment: cli.environment, timeout: commandTimeout)
+        busy[address] = nil
+        if let text = RemoteRenewalWords.disable(result) { notices[address] = text }
+        await readStatusAgain()
+    }
+
+    /// **Clean Up Now**: `session cleanup`, which retries ending every
+    /// server's earlier chains (the CLI has no per-server form).
+    public func cleanUp(_ address: String) async {
+        guard capability.cleanup, busy[address] == nil, let cli = cli() else { return }
+        busy[address] = .cleaningUp
+        notices[address] = nil
+        let result = await CLIProcess.run(cli.path, ["session", "cleanup", "--json"], environment: cli.environment,
+                                          timeout: cleanupTimeout)
+        busy[address] = nil
+        if let text = RemoteRenewalWords.cleanup(result) { notices[address] = text }
+        await readStatusAgain()
+    }
+
+    /// Reads `status --json` again after a command. Counted, so
+    /// `waitUntilIdle` also waits for the read and what it starts: a read
+    /// asked for while another one runs returns before it happens.
+    private func readStatusAgain() async {
+        reads += 1
+        await refreshStatus?()
+        reads -= 1
+    }
+
+    /// The app is quitting: no run it started outlives it. A waiting
+    /// request stays with the CLI and is finished at the next start.
+    public func stopAll() {
+        quitting = true
+        for process in runs.values { process.terminate() }
+        for process in enrollRuns.values { process.terminate() }
+    }
+
+    /// Until every run under way has ended and the status reads it asked
+    /// for are done (for tests).
+    public func waitUntilIdle() async {
+        while true {
+            let open = Array(runs.values) + Array(enrollRuns.values)
+            if open.isEmpty, busy.isEmpty, reads == 0 { return }
+            for process in open { _ = await process.wait() }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    // MARK: What a row shows
+
+    /// When a new request may be made: the later of the CLI's record and the
+    /// last run's answer.
+    public func retryAfter(for server: ServerStatus) -> Date? {
+        let fromReport = reports[server.server].flatMap { $0.credentialId == server.credentialId ? $0.retryAfter : nil }
+        switch (server.remoteRenewal.retryAfter, fromReport) {
+        case let (a?, b?): return max(a, b)
+        case let (a, b): return a ?? b
+        }
+    }
+
+    public func row(for server: ServerStatus, now: Date = Date()) -> Row {
+        guard capability.renew else { return .hidden }
+        let address = server.server
+        let remote = server.remoteRenewal
+        let running = runs[address] != nil
+        let pending = remote.pending != nil
+        let report = reports[address].flatMap { $0.credentialId == server.credentialId ? $0 : nil }
+        var row = Row()
+        row.working = running || busy[address] != nil
+        if capability.enroll {
+            if enrollments[address] != nil {
+                row.toggle = .confirming
+            } else {
+                row.toggle = remote.enrolled || pending ? .on : .off
+            }
+        }
+        let idle = !running && busy[address] == nil
+        var ask = Row.Ask.available
+        if let after = retryAfter(for: server), after > now { ask = .notBefore(after) }
+        if running || pending {
+            row.line = RemoteRenewalWords.waiting
+            row.link = remote.pending?.url ?? report?.url
+            row.cancel = capability.cancel && busy[address] != .cancelling
+            if idle {
+                // The run ended (still waiting, or the server could not be
+                // reached): checked again by hand.
+                row.ask = ask
+                row.askShown = true
+                if let report, !report.approved { row.notice = report.text }
+            }
+        } else if let enrollment = enrollments[address] {
+            row.line = RemoteRenewalWords.confirming
+            row.link = enrollment.url
+        } else if remote.chainEndPending {
+            row.line = RemoteRenewalWords.chainEndPending
+            row.cleanUp = capability.cleanup && idle
+        } else {
+            let text: String?
+            if let report {
+                text = report.approved ? nil : report.text
+            } else if let outcome = remote.lastOutcome, outcome != "approved" {
+                text = RemoteRenewalWords.outcome(outcome, rule: nil, exitCode: -1, detail: nil)
+            } else {
+                text = nil
+            }
+            row.line = text
+            row.isError = text != nil
+            if remote.enrolled, idle {
+                row.ask = ask
+                row.askShown = text != nil
+            }
+        }
+        if let notice = notices[address] { row.notice = notice }
+        return row
+    }
+}

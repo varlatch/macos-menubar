@@ -28,6 +28,8 @@ final class AppController: ObservableObject {
     let signIn: SignInController
     /// Which browser profile opens links (ADR-0073).
     let browser: BrowserController
+    /// Renewing a session from another device (ADR-0074).
+    let remote: RemoteRenewalController
     let releases = ReleaseChecker(cacheURL: AppSupport.directory.appendingPathComponent("update.json"))
     let notifier = Notifier()
     let loginItem = LoginItemController()
@@ -50,6 +52,7 @@ final class AppController: ObservableObject {
         signIn = SignInController { store.resolveCLI() }
         browser = BrowserController(stateDirectory: AppSupport.directory, cli: { store.resolveCLI() },
                                     systemOpener: { NSWorkspace.shared.open($0) })
+        remote = RemoteRenewalController { store.resolveCLI() }
     }
 
     func launch() {
@@ -71,6 +74,8 @@ final class AppController: ObservableObject {
             if case .signedIn(let server, _) = outcome { self.store.remember([server]) }
             self.notifier.post(outcome, device: self.deviceSignIn)
         }
+        remote.refreshStatus = { [weak self] in await self?.store.refresh() }
+        store.onStatusRead = { [weak self] servers in self?.remote.statusRead(servers) }
         browser.onNotice = { [weak self] message, isError in
             self?.notifier.postBrowser(message, isError: isError)
         }
@@ -251,11 +256,14 @@ final class AppController: ObservableObject {
     /// Whether the CLI has `browser`, then the choices again.
     func refreshBrowser() {
         let browser = self.browser
+        let remote = self.remote
         let store = self.store
         Task {
             await browser.checkCapability(version: store.cliVersion)
             await browser.refresh(servers: store.servers.map(\.server))
         }
+        // Whether the CLI has remote renewal: asked once per version too.
+        Task { await remote.checkCapability(version: store.cliVersion) }
     }
 
     func copy(_ text: String) {
@@ -266,6 +274,36 @@ final class AppController: ObservableObject {
     /// The app is quitting: a sign-in it started must not outlive it.
     func terminate() {
         signIn.cancel(quietly: true)
+        remote.stopAll()
+    }
+
+    // MARK: Remote renewal (ADR-0074)
+
+    /// A waiting request's page, or an enrollment's confirmation page, in
+    /// the server's browser profile.
+    func openRemoteRenewalPage(_ server: String) {
+        guard let status = store.servers.first(where: { $0.server == server }),
+              let link = remote.row(for: status).link else { return }
+        openLink(link, in: .server(server))
+    }
+
+    func askOnPhone(_ server: String) {
+        remote.askOnPhone(server)
+    }
+
+    func cancelRemoteRenewal(_ server: String) {
+        let remote = self.remote
+        Task { await remote.cancel(server) }
+    }
+
+    func setRemoteRenewal(_ on: Bool, for server: String) {
+        let remote = self.remote
+        Task { await remote.setRemoteRenewal(on, for: server) }
+    }
+
+    func cleanUpRemoteRenewal(_ server: String) {
+        let remote = self.remote
+        Task { await remote.cleanUp(server) }
     }
 
     /// The panel opened: read the CLI version and the sessions again, and
@@ -278,6 +316,7 @@ final class AppController: ObservableObject {
             await store.refresh()
             await browser.checkCapability(version: store.cliVersion)
             await browser.refresh(servers: store.servers.map(\.server))
+            await remote.checkCapability(version: store.cliVersion)
             checkReleases(maxAge: ReleaseRules.panelMaxAge)
             DebugHooks.writeState()
         }

@@ -133,6 +133,38 @@ works the same, just silently.
 Servers on `localhost` or `127.*` are left out unless **Show localhost
 servers** is on.
 
+## Renew from your phone
+
+With a Varlatch CLI that has `varlatch session renew --remote` (Varlatch
+ADR-0074, a varlatchd server), a session on this Mac can be renewed with
+your approval on another device, such as your phone, without signing in at
+the Mac again. The app runs the CLI only; it never talks to a server
+itself.
+
+- **Remote Renewal** in a server's **…** menu turns it on or off
+  (`varlatch session remote-renewal enable` or `disable`). Turning it on
+  needs a passkey confirmation: the row says "Confirm remote renewal on
+  your phone", and a click opens the confirmation page. Only a session
+  signed in at this Mac in the browser or with a code can be enrolled; the
+  row says why when it cannot (a token or OIDC session, no sign-in method
+  recorded, an agent-safe run, blocked by an admin, a server too old).
+- When an enrolled session is about to expire, or expired less than a day
+  ago, the app asks for a renewal on its own, once per session
+  (`varlatch session renew --remote --wait --json`). While it waits, the row
+  says "Waiting for approval on another device", with **Cancel**; a click
+  on the line opens the request's page in the server's browser profile. A
+  request still waiting when the app starts is picked up again.
+- After a denial, an expiry, a cancel or a refusal the app does not ask
+  again on its own. The row says how it ended and offers **Ask on Phone**
+  next to **Renew** (renewing at this Mac), held back until the time the
+  server gives when it asks you to wait. **Ask on Phone** is also in the
+  **…** menu.
+- After signing out or in again while the server could not be reached,
+  the row says "Finishing sign-out when the server is reachable", with
+  **Clean Up Now** (`varlatch session cleanup`).
+
+With an older CLI none of this shows, and the app works as before.
+
 ## Updates
 
 With **Check for new CLI releases** on, the panel's footer shows when a
@@ -161,7 +193,9 @@ The app runs `varlatch status --json` on a timer. That command reads
 `~/.config/varlatch/credentials.json` and repository-local state; it makes
 no network requests and never uses a stored credential. The app never reads
 the credentials file itself. The only network requests are the ones you
-start with a click (sign in, renew, verify, log out) and, with **Check for
+start with a click (sign in, renew, verify, log out, remote renewal), the
+CLI's own requests when the app asks for a remote renewal on its own (see
+[Renew from your phone](#renew-from-your-phone)) and, with **Check for
 new CLI releases** on, an anonymous request for the latest release to
 GitHub's API, cached in
 `~/Library/Application Support/com.varlatch.menubar/update.json`. That
@@ -296,8 +330,10 @@ It then keeps its state in
 `~/Library/Application Support/com.varlatch.menubar/debug-state.json` and
 answers `notifyutil -p com.varlatch.menubar.debug.<name>`, where `<name>` is
 `dump-state`, `open-panel`, `settings`, `refresh`, `sign-in`, `device`,
-`cancel`, `verify`, `logout`, `quit`, `check-releases`, `install-cli`,
-`check-app-update`, or `restart` (the actions use the first server shown).
+`cancel`, `verify`, `logout`, `ask-on-phone`, `cancel-remote-renewal`,
+`open-remote-renewal-page`, `remote-renewal-on`, `remote-renewal-off`,
+`clean-up`, `quit`, `check-releases`, `install-cli`, `check-app-update`, or
+`restart` (the actions use the first server shown).
 
 See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release.
 

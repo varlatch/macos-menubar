@@ -378,48 +378,60 @@ struct SessionRow: View {
     @EnvironmentObject private var signIn: SignInController
     @EnvironmentObject private var controller: AppController
     @EnvironmentObject private var browser: BrowserController
+    @EnvironmentObject private var remote: RemoteRenewalController
 
     var body: some View {
         let health = server.health(now: now)
-        HStack(spacing: 10) {
-            Circle()
-                .fill(color(for: health))
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Sessions.host(of: server.server))
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                detail(health)
-                    .font(.system(size: 11))
-            }
-            Spacer(minLength: 8)
-            if controller.loggingOut.contains(server.server) {
-                ProgressView().controlSize(.small)
-            } else {
-                if signIn.state == .idle {
-                    // Renewing is signing in again: the CLI revokes the old
-                    // credential only once the new one is saved.
-                    if health == .expired {
-                        Button("Log In") { controller.signIn(to: server.server) }
-                    } else {
-                        Button("Renew") { controller.signIn(to: server.server) }
-                            .help("Sign in again for a fresh session")
+        let renewal = remote.row(for: server, now: now)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(color(for: health))
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Sessions.host(of: server.server))
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    detail(health)
+                        .font(.system(size: 11))
+                }
+                Spacer(minLength: 8)
+                if controller.loggingOut.contains(server.server) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    if renewal.askShown, let ask = renewal.ask {
+                        // After an outcome: ask again from another device,
+                        // next to renewing here.
+                        Button("Ask on Phone") { controller.askOnPhone(server.server) }
+                            .disabled(ask != .available)
+                            .help("Ask for approval on another device, such as a phone")
                     }
+                    if signIn.state == .idle {
+                        // Renewing is signing in again: the CLI revokes the old
+                        // credential only once the new one is saved.
+                        if health == .expired {
+                            Button("Log In") { controller.signIn(to: server.server) }
+                        } else {
+                            Button("Renew") { controller.signIn(to: server.server) }
+                                .help("Sign in again for a fresh session")
+                        }
+                    }
+                    if browser.capable {
+                        BrowserChoiceButton(target: .server(server.server), picker: $picker)
+                    }
+                    Menu {
+                        menuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("More")
                 }
-                if browser.capable {
-                    BrowserChoiceButton(target: .server(server.server), picker: $picker)
-                }
-                Menu {
-                    menuItems
-                } label: {
-                    Image(systemName: "ellipsis")
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More")
             }
+            RemoteRenewalLine(server: server.server, row: renewal, now: now)
         }
         .controlSize(.small)
         .padding(.horizontal, 14)
@@ -433,6 +445,21 @@ struct SessionRow: View {
     private var menuItems: some View {
         if controller.deviceSignIn, signIn.state == .idle {
             Button("Sign In from Another Device") { controller.signInFromAnotherDevice(to: server.server) }
+            Divider()
+        }
+        let renewal = remote.row(for: server, now: now)
+        if let ask = renewal.ask {
+            Button("Ask on Phone") { controller.askOnPhone(server.server) }
+                .disabled(ask != .available)
+        }
+        if let toggle = renewal.toggle {
+            Toggle("Remote Renewal", isOn: Binding(
+                get: { toggle != .off },
+                set: { controller.setRemoteRenewal($0, for: server.server) }
+            ))
+            .disabled(renewal.working)
+        }
+        if renewal.ask != nil || renewal.toggle != nil {
             Divider()
         }
         Button("Open Dashboard") { controller.openDashboard(server.server) }
@@ -498,5 +525,63 @@ struct MessageView<Actions: View>: View {
 extension MessageView where Actions == EmptyView {
     init(symbol: String, title: String, detail: String? = nil, isError: Bool = false) {
         self.init(symbol: symbol, title: title, detail: detail, isError: isError) { EmptyView() }
+    }
+}
+
+/// A session's remote renewal (ADR-0074) under its row: waiting for an
+/// approval, confirming the enrollment, finishing a sign-out, or how the
+/// last request ended. Nothing with a CLI that cannot renew remotely.
+@MainActor
+struct RemoteRenewalLine: View {
+    let server: String
+    let row: RemoteRenewalController.Row
+    let now: Date
+    @EnvironmentObject private var controller: AppController
+
+    var body: some View {
+        if row.line != nil || row.notice != nil || row.askShown {
+            VStack(alignment: .leading, spacing: 2) {
+                if let line = row.line {
+                    HStack(spacing: 6) {
+                        if row.working {
+                            ProgressView().controlSize(.mini)
+                        }
+                        if row.link != nil {
+                            // The request's page, in this server's browser.
+                            Button(line) { controller.openRemoteRenewalPage(server) }
+                                .buttonStyle(.link)
+                                .help("Open the page to approve on, in this server's browser")
+                        } else {
+                            Text(line)
+                                .foregroundStyle(row.isError ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        if row.cancel {
+                            Button("Cancel") { controller.cancelRemoteRenewal(server) }
+                                .help("Cancel the request")
+                        }
+                        if row.cleanUp {
+                            Button("Clean Up Now") { controller.cleanUpRemoteRenewal(server) }
+                                .help("Try to finish signing out on the server now")
+                        }
+                    }
+                }
+                if row.askShown, case .notBefore(let date)? = row.ask {
+                    Text(RemoteRenewalWords.retryText(date, now: now))
+                        .foregroundStyle(.secondary)
+                }
+                if let notice = row.notice {
+                    Text(notice)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .font(.system(size: 11))
+            .controlSize(.mini)
+            // Under the server's name, past the dot.
+            .padding(.leading, 18)
+        }
     }
 }

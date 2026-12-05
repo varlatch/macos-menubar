@@ -32,6 +32,21 @@ struct FakeCLI {
         try! text.write(to: dir.appendingPathComponent("fake.env"), atomically: true, encoding: .utf8)
     }
 
+    /// What `browser list --json` prints.
+    func setBrowserList(_ json: String) {
+        try! json.write(to: dir.appendingPathComponent("browser-list.json"), atomically: true, encoding: .utf8)
+    }
+
+    /// What `browser open --json` prints.
+    func setOpenResult(_ json: String) {
+        try! json.write(to: dir.appendingPathComponent("open.json"), atomically: true, encoding: .utf8)
+    }
+
+    /// What the last `browser open --url-stdin` read on its standard input.
+    var openedStdin: String? {
+        try? String(contentsOf: dir.appendingPathComponent("opened-stdin"), encoding: .utf8)
+    }
+
     /// The browser sign-in link the fake printed last.
     var enrollLink: String? {
         try? String(contentsOf: dir.appendingPathComponent("enroll-link"), encoding: .utf8)

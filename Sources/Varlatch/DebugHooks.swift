@@ -54,6 +54,7 @@ enum DebugHooks {
         // After each change has been applied.
         for publisher in [AppController.shared.store.objectWillChange.eraseToAnyPublisher(),
                           AppController.shared.signIn.objectWillChange.eraseToAnyPublisher(),
+                          AppController.shared.browser.objectWillChange.eraseToAnyPublisher(),
                           AppController.shared.objectWillChange.eraseToAnyPublisher()] {
             publisher
                 .receive(on: RunLoop.main)
@@ -66,6 +67,15 @@ enum DebugHooks {
     private static var firstServer: String? {
         let store = AppController.shared.store
         return store.servers.first?.server ?? store.knownServer
+    }
+
+    static func redacted(_ state: SignInController.State) -> String {
+        switch state {
+        case .browser(let server, let link):
+            return "browser(server: \(server), link: \(link == nil ? "none yet" : "held"))"
+        default:
+            return "\(state)"
+        }
     }
 
     /// Keeps the last values of something that happened, such as the
@@ -94,7 +104,15 @@ enum DebugHooks {
             },
             "knownServer": store.knownServer ?? "",
             "rememberedServers": store.memory.servers,
-            "signIn": "\(controller.signIn.state)",
+            // Never the sign-in link: it holds the callback's nonce.
+            "signIn": redacted(controller.signIn.state),
+            // Whether `browser` is there, and how much it lists; never a
+            // profile's name, account or picture.
+            "browserCapable": controller.browser.capable,
+            "browserInstallations": controller.browser.state.installations.map {
+                "\($0.install): \($0.profiles.count) profiles"
+            },
+            "browserHiddenProfiles": controller.browser.hidden.pairs.count,
             "deviceSignIn": controller.deviceSignIn,
             "cliInstall": controller.cliInstall.map { "\($0)" } ?? "",
             "availableRelease": controller.availableRelease?.description ?? "",

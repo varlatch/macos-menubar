@@ -9,12 +9,21 @@ struct PanelView: View {
     @EnvironmentObject private var store: SessionStore
     @EnvironmentObject private var signIn: SignInController
     @EnvironmentObject private var controller: AppController
+    @EnvironmentObject private var browser: BrowserController
     /// The address form is open: "Add Server" or "Other Server".
     @State private var connecting = false
+    /// The browser picker shown: under a server's row, or the default's
+    /// under the header.
+    @State private var picker: BrowserTarget?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if browser.capable, picker == .default {
+                BrowserPickerView(target: .default, servers: store.servers.map(\.server)) { picker = nil }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            }
             Divider()
             // Countdowns move on their own between reads.
             TimelineView(.periodic(from: .now, by: 10)) { context in
@@ -54,6 +63,10 @@ struct PanelView: View {
         }
         .onDisappear {
             connecting = false
+            picker = nil
+        }
+        .onChange(of: browser.capable) { capable in
+            if !capable { picker = nil }
         }
     }
 
@@ -64,6 +77,11 @@ struct PanelView: View {
             Text("Varlatch")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
+            if browser.capable {
+                // The default choice: release notes, and servers without a
+                // choice of their own.
+                BrowserChoiceButton(target: .default, picker: $picker)
+            }
             if store.cliState == .ready, !store.servers.isEmpty {
                 Button {
                     controller.verify()
@@ -116,7 +134,14 @@ struct PanelView: View {
             if !store.servers.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(store.servers) { server in
-                        SessionRow(server: server, probe: store.probe(for: server), now: now)
+                        SessionRow(server: server, probe: store.probe(for: server), now: now, picker: $picker)
+                        if browser.capable, picker == .server(server.server) {
+                            BrowserPickerView(target: .server(server.server), servers: store.servers.map(\.server)) {
+                                picker = nil
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 6)
+                        }
                     }
                 }
             } else if store.knownServer != nil, !connectShown {
@@ -229,6 +254,7 @@ struct PendingSignInView: View {
     let now: Date
     @EnvironmentObject private var signIn: SignInController
     @EnvironmentObject private var controller: AppController
+    @EnvironmentObject private var browser: BrowserController
     @State private var copied = false
 
     var body: some View {
@@ -246,11 +272,22 @@ struct PendingSignInView: View {
             case .idle:
                 EmptyView()
             case .browser(let server, let link):
-                Text("Finish in your browser.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("Finish in your browser.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if browser.capable {
+                        // Once, whatever is chosen for the server.
+                        Button("Open in Default Browser") { controller.openSignInLink(system: true) }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11))
+                            .disabled(link == nil)
+                            .help("Open the sign-in page in the system's default browser instead")
+                    }
+                }
                 buttons {
-                    Button("Open Link") { link.map(controller.open) }
+                    Button("Open Link") { controller.openSignInLink() }
                         .disabled(link == nil)
                         .help("Open the sign-in page again, for when it opened in the wrong browser")
                     if controller.deviceSignIn {
@@ -263,7 +300,7 @@ struct PendingSignInView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 buttons {}
-            case .device(_, let code?):
+            case .device(let server, let code?):
                 Text("On any device, such as a phone: open this address, sign in with your passkey, and enter the code.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -305,7 +342,7 @@ struct PendingSignInView: View {
                             copied = false
                         }
                     }
-                    Button("Open Link") { controller.open(code.verificationUri) }
+                    Button("Open Link") { controller.openLink(code.verificationUri, in: .server(server)) }
                         .help("Open the address here, to approve in this browser")
                 }
             }
@@ -337,8 +374,10 @@ struct SessionRow: View {
     let server: ServerStatus
     let probe: ServerStatus.Probe?
     let now: Date
+    @Binding var picker: BrowserTarget?
     @EnvironmentObject private var signIn: SignInController
     @EnvironmentObject private var controller: AppController
+    @EnvironmentObject private var browser: BrowserController
 
     var body: some View {
         let health = server.health(now: now)
@@ -367,6 +406,9 @@ struct SessionRow: View {
                         Button("Renew") { controller.signIn(to: server.server) }
                             .help("Sign in again for a fresh session")
                     }
+                }
+                if browser.capable {
+                    BrowserChoiceButton(target: .server(server.server), picker: $picker)
                 }
                 Menu {
                     menuItems

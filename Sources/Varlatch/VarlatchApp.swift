@@ -12,6 +12,7 @@ struct VarlatchApp: App {
             PanelView()
                 .environmentObject(store)
                 .environmentObject(controller.signIn)
+                .environmentObject(controller.browser)
                 .environmentObject(controller)
         } label: {
             let state = store.overall()

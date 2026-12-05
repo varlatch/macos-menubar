@@ -182,6 +182,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         DebugHooks.record("notified", ["[\(content.categoryIdentifier)] \(title)"])
     }
 
+    /// A link opened in the default browser instead of the chosen one, or a
+    /// browser choice that could not be changed. Never holds the link.
+    func postBrowser(_ message: String, isError: Bool) {
+        let content = UNMutableNotificationContent()
+        content.title = isError ? "Browser" : "Chosen browser not used"
+        content.body = message
+        content.categoryIdentifier = Category.outcome
+        deliver("browser", content)
+        DebugHooks.record("notified", ["[browser] \(message)"])
+    }
+
     private func deliver(_ identifier: String, _ content: UNNotificationContent) {
         center?.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
@@ -227,7 +238,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             case Action.update:
                 if let version { controller.updateCLI(to: version) }
             case Action.notes:
-                if let version { NSWorkspace.shared.open(ReleaseChecker.releaseURL(version)) }
+                if let version { controller.openReleaseNotes(version) }
             case UNNotificationDefaultActionIdentifier:
                 StatusItem.openPanel()
             default:

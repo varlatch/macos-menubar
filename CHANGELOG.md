@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Open links in a chosen browser profile** (Varlatch ADR-0073), with a
+  Varlatch CLI that has `varlatch browser`. Each server's row shows the
+  picture of the browser profile its links open in; a click opens a picker
+  with **Inherit default**, **System default**, the profiles in use, and
+  **All profiles…** with a filter, **Hide** and **Show hidden**, plus
+  **Open in an app window**. The header's picture is the default choice,
+  for release notes and servers without their own. The choice is stored by
+  the CLI (`browser set` and `unset`); hidden profiles are this app's own
+  display preference.
+- The dashboard, sign-in links (**Open Link**, a second **Log In**, the
+  device sign-in's address) and release notes open through
+  `varlatch browser open`, with the link on the CLI's standard input. A
+  pending browser sign-in also offers **Open in Default Browser**. A chosen
+  browser that cannot be used falls back to the default browser, with a
+  notification saying why. With an older CLI, links open as before.
+- The debug state file no longer holds a pending sign-in's link.
+
 ## 0.3.1 (2026-12-01)
 
 - **The panel's footer shows the app's version** next to the CLI's, as

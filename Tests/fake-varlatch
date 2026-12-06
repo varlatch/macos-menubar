@@ -35,15 +35,16 @@
 #   FAKE_RENEW        how `session renew --remote --wait --json` ends:
 #                     approve (default) | pending | deny | expire | cancel |
 #                     cancel-disabled | refuse | disabled | chain-ended |
-#                     unreachable | other-process | empty-outcome |
-#                     missing-outcome | crash (exit 3, no JSON) | hang
+#                     unreachable | unreachable-no-url | other-process |
+#                     empty-outcome | missing-outcome |
+#                     crash (exit 3, no JSON) | hang
 #   FAKE_RENEW_SLEEP  seconds it waits first (default 0)
 #   FAKE_RENEW_RC     exit status for empty-outcome / missing-outcome (default 79)
 #   FAKE_RENEW_STDERR stderr line for empty-outcome / missing-outcome (default none)
 #   FAKE_RULE         a refusal's rule (refuse; default cooldown)
 #   FAKE_RETRY_AFTER  a refusal's retryAfter (default none)
 #   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | none |
-#                     approved | denied | expired
+#                     approved | denied | expired | unreachable
 #   FAKE_WHOAMI       how `whoami` ends: ok (default) | unreachable
 #   FAKE_WHOAMI_AFTER settle whoami-status.json on this whoami call (default 1)
 #   FAKE_STATUS_GATE  filename in $dir: status snapshots status.json, touches
@@ -55,6 +56,7 @@
 #   FAKE_ENABLE_WAIT  how the waiting `enable --json` ends: confirmed
 #                     (default) | expired | cancelled | hang
 #   FAKE_DISABLE      ok (default) | unreachable | too-old | not-accepted
+#   FAKE_DISABLE_SLEEP seconds disable waits first (default 0)
 #   FAKE_CLEANUP      ok (default) | unreachable
 dir=${FAKE_VARLATCH_DIR:-$HOME}
 # shellcheck source=/dev/null
@@ -232,6 +234,7 @@ case "${1:-}" in
             approved) renewal approved "" "" "Renewed session stored." 0 ;;
             denied) renewal denied "" "" "The renewal request was denied." 77 ;;
             expired) renewal expired "" "" "The renewal request expired before anyone answered it." 80 ;;
+            unreachable) renewal unreachable "" "" "The server cannot be reached; the request is kept." 69 ;;
             *) renewal cancelled "" "" "The renewal request was cancelled." 81 ;;
           esac
         fi
@@ -247,6 +250,9 @@ case "${1:-}" in
           disabled) renewal refused disabled "" "Remote renewal was turned off for this session; sign in again, then turn it on." 79 ;;
           chain-ended) renewal chain-ended "" "" "This machine's session was ended; sign in at this machine again." 79 ;;
           unreachable) renewal unreachable "" "" "The server cannot be reached; the request is kept." 69 ;;
+          unreachable-no-url)
+            printf '{\n  "version": 1,\n  "server": "%s",\n  "outcome": "unreachable",\n  "requestId": null,\n  "url": null,\n  "expiresAt": null,\n  "credentialExpiresAt": null,\n  "rule": null,\n  "retryAfter": null,\n  "message": "The server cannot be reached; the request is kept."\n}\n' "$server"
+            exit 69 ;;
           other-process) renewal "" "" "" "Another varlatch process is handling the renewal request." 75 ;;
           empty-outcome)
             [ -n "${FAKE_RENEW_STDERR:-}" ] && echo "$FAKE_RENEW_STDERR" >&2
@@ -277,6 +283,7 @@ case "${1:-}" in
           hang) exec sleep 600 ;;
         esac ;;
       "remote-renewal disable")
+        sleep "${FAKE_DISABLE_SLEEP:-0}"
         case "${FAKE_DISABLE:-ok}" in
           ok) echo "Remote renewal is off for this machine's session on $server; pending requests are closed." ;;
           unreachable) echo "$server cannot be reached (connection refused); remote renewal is unchanged." >&2; exit 69 ;;

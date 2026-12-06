@@ -25,6 +25,13 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
             url = try? c.decodeIfPresent(String.self, forKey: .url)
         }
 
+        /// Stable identity for this waiting request: its page URL (which
+        /// carries `/me/renewals/<id>`), falling back to its timestamps.
+        public var requestKey: String {
+            if let url = RemoteRenewalWords.nonEmpty(url) { return url }
+            return "\(requestedAt?.timeIntervalSince1970 ?? 0)|\(expiresAt?.timeIntervalSince1970 ?? 0)"
+        }
+
         enum CodingKeys: String, CodingKey { case requestedAt, expiresAt, url }
     }
 
@@ -107,6 +114,8 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     public var outcome: String?
     public var rule: String?
     public var retryAfter: Date?
+    /// The request's id, when the CLI named one.
+    public var requestId: String?
     /// The request's page, when the CLI named one.
     public var url: String?
     public var exitCode: Int32
@@ -115,11 +124,12 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     /// The stored credential the request was for: the report goes with it.
     public var credentialId: String?
 
-    public init(outcome: String? = nil, rule: String? = nil, retryAfter: Date? = nil, url: String? = nil,
-                exitCode: Int32, detail: String? = nil, credentialId: String? = nil) {
+    public init(outcome: String? = nil, rule: String? = nil, retryAfter: Date? = nil, requestId: String? = nil,
+                url: String? = nil, exitCode: Int32, detail: String? = nil, credentialId: String? = nil) {
         self.outcome = outcome
         self.rule = rule
         self.retryAfter = retryAfter
+        self.requestId = requestId
         self.url = url
         self.exitCode = exitCode
         self.detail = detail
@@ -130,6 +140,7 @@ public struct RemoteRenewalReport: Equatable, Sendable {
         var outcome: String?
         var rule: String?
         var retryAfter: String?
+        var requestId: String?
         var url: String?
         var message: String?
     }
@@ -140,7 +151,9 @@ public struct RemoteRenewalReport: Equatable, Sendable {
         let document = try? JSONDecoder().decode(Document.self, from: Data(result.stdout.utf8))
         return RemoteRenewalReport(outcome: RemoteRenewalWords.nonEmpty(document?.outcome),
                                    rule: RemoteRenewalWords.nonEmpty(document?.rule),
-                                   retryAfter: ServerStatus.date(document?.retryAfter), url: document?.url,
+                                   retryAfter: ServerStatus.date(document?.retryAfter),
+                                   requestId: RemoteRenewalWords.nonEmpty(document?.requestId),
+                                   url: RemoteRenewalWords.nonEmpty(document?.url),
                                    exitCode: result.exitCode,
                                    detail: RemoteRenewalWords.summary(result) ?? RemoteRenewalWords.nonEmpty(document?.message),
                                    credentialId: credentialId)

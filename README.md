@@ -144,10 +144,12 @@ itself.
 - **Remote Renewal** in a server's **…** menu turns it on or off
   (`varlatch session remote-renewal enable` or `disable`). Turning it on
   needs a passkey confirmation: the row says "Confirm remote renewal on
-  your phone", and a click opens the confirmation page. Only a session
-  signed in at this Mac in the browser or with a code can be enrolled; the
-  row says why when it cannot (a token or OIDC session, no sign-in method
-  recorded, an agent-safe run, blocked by an admin, a server too old).
+  your phone", and a click opens the confirmation page. Turning it off
+  stays off for that session: sign in again before turning it back on. Only
+  a session signed in at this Mac in the browser or with a code can be
+  enrolled; the row says why when it cannot (a token or OIDC session, no
+  sign-in method recorded, an agent-safe run, blocked by an admin, a server
+  too old).
 - When an enrolled session is about to expire, or expired less than a day
   ago, the app asks for a renewal on its own, once per session
   (`varlatch session renew --remote --wait --json`). While it waits, the row

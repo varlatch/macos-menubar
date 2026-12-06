@@ -67,7 +67,7 @@ public final class RemoteRenewalController: ObservableObject {
 
     /// What a server's row shows for remote renewal.
     public struct Row: Equatable, Sendable {
-        public enum Toggle: Equatable, Sendable { case on, off, confirming }
+        public enum Toggle: Equatable, Sendable { case on, off, confirming, disabled }
         public enum Ask: Equatable, Sendable {
             case available
             /// Not before this time ("Ask again after 14:05").
@@ -189,7 +189,16 @@ public final class RemoteRenewalController: ObservableObject {
         self.servers = servers
         statusSeen = true
         let keptReports = reports.filter { entry in
-            servers.contains { $0.server == entry.key && $0.credentialId == entry.value.credentialId }
+            guard let server = servers.first(where: { $0.server == entry.key && $0.credentialId == entry.value.credentialId }) else {
+                return false
+            }
+            // Drop an unreachable/pending report once the status shows the
+            // request was settled elsewhere (or the session was disabled).
+            if entry.value.isTransient, server.remoteRenewal.pending == nil,
+               server.remoteRenewal.lastOutcome != nil || server.remoteRenewal.disabled {
+                return false
+            }
+            return true
         }
         if keptReports != reports { reports = keptReports }
         let keptNotices = notices.filter { entry in servers.contains { $0.server == entry.key } }
@@ -207,7 +216,7 @@ public final class RemoteRenewalController: ObservableObject {
                 // Finish what was asked before the app started.
                 asked.insert(key)
                 startWait(server)
-            } else if remote.enrolled, remote.pending == nil, remote.lastOutcome == nil, !remote.chainEndPending,
+            } else if remote.enrolled, !remote.disabled, remote.pending == nil, remote.lastOutcome == nil, !remote.chainEndPending,
                       server.inRemoteRenewalWindow(now: now), !asked.contains(key) {
                 asked.insert(key)
                 startWait(server)
@@ -223,10 +232,11 @@ public final class RemoteRenewalController: ObservableObject {
     // MARK: Actions
 
     /// **Ask on Phone**: a request made by hand, or the waiting one checked
-    /// again. Not while a run is under way, nor before `retryAfter`.
+    /// again. Not while a run is under way, when disabled, nor before `retryAfter`.
     public func askOnPhone(_ address: String, now: Date = Date()) {
         guard capability.renew, !quitting, runs[address] == nil, busy[address] == nil,
-              let server = servers.first(where: { $0.server == address }) else { return }
+              let server = servers.first(where: { $0.server == address }),
+              !server.remoteRenewal.disabled else { return }
         if let after = retryAfter(for: server), after > now { return }
         asked.insert(Self.key(server))
         startWait(server)
@@ -258,7 +268,8 @@ public final class RemoteRenewalController: ObservableObject {
             self.waiting.remove(address)
             // Stopped by the app (quitting) says nothing.
             if !result.signaled || result.timedOut {
-                self.reports[address] = .from(result, credentialId: credentialId)
+                let report = RemoteRenewalReport.from(result, credentialId: credentialId)
+                self.reports[address] = report.isNone ? nil : report
             }
             await self.readStatusAgain()
         }
@@ -281,13 +292,15 @@ public final class RemoteRenewalController: ObservableObject {
         }
         let result = await CLIProcess.run(cli.path, ["session", "renew", "--remote", "--cancel", "--server", address, "--json"],
                                           environment: cli.environment, timeout: commandTimeout)
-        reports[address] = .from(result, credentialId: credentialId)
+        let report = RemoteRenewalReport.from(result, credentialId: credentialId)
+        reports[address] = report.isNone ? nil : report
         busy[address] = nil
         await readStatusAgain()
     }
 
     /// The **Remote Renewal** switch.
     public func setRemoteRenewal(_ on: Bool, for address: String) async {
+        guard servers.first(where: { $0.server == address })?.remoteRenewal.disabled != true else { return }
         if on { await enable(address) } else { await disable(address) }
     }
 
@@ -413,7 +426,9 @@ public final class RemoteRenewalController: ObservableObject {
         var row = Row()
         row.working = running || busy[address] != nil
         if capability.enroll {
-            if enrollments[address] != nil {
+            if remote.disabled {
+                row.toggle = .disabled
+            } else if enrollments[address] != nil {
                 row.toggle = .confirming
             } else {
                 row.toggle = remote.enrolled || pending ? .on : .off
@@ -427,11 +442,13 @@ public final class RemoteRenewalController: ObservableObject {
             row.link = remote.pending?.url ?? report?.url
             row.cancel = capability.cancel && busy[address] != .cancelling
             if idle {
-                // The run ended (still waiting, or the server could not be
-                // reached): checked again by hand.
-                row.ask = ask
-                row.askShown = true
-                if let report, !report.approved { row.notice = report.text }
+                if !remote.disabled {
+                    // The run ended (still waiting, or the server could not be
+                    // reached): checked again by hand.
+                    row.ask = ask
+                    row.askShown = true
+                }
+                if let report, !report.approved, !report.isNone { row.notice = report.text }
             }
         } else if let enrollment = enrollments[address] {
             row.line = RemoteRenewalWords.confirming
@@ -439,11 +456,14 @@ public final class RemoteRenewalController: ObservableObject {
         } else if remote.chainEndPending {
             row.line = RemoteRenewalWords.chainEndPending
             row.cleanUp = capability.cleanup && idle
+        } else if remote.disabled {
+            row.line = RemoteRenewalWords.disabled
+            row.isError = false
         } else {
             let text: String?
             if let report {
-                text = report.approved ? nil : report.text
-            } else if let outcome = remote.lastOutcome, outcome != "approved" {
+                text = (report.approved || report.isNone) ? nil : report.text
+            } else if let outcome = remote.lastOutcome, outcome != "approved", outcome != "none" {
                 text = RemoteRenewalWords.outcome(outcome, rule: nil, exitCode: -1, detail: nil)
             } else {
                 text = nil
@@ -455,7 +475,7 @@ public final class RemoteRenewalController: ObservableObject {
                 row.askShown = text != nil
             }
         }
-        if let notice = notices[address] { row.notice = notice }
+        if let notice = notices[address], notice != row.line { row.notice = notice }
         return row
     }
 }

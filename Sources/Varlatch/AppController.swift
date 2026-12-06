@@ -75,7 +75,9 @@ final class AppController: ObservableObject {
             self.notifier.post(outcome, device: self.deviceSignIn)
         }
         remote.refreshStatus = { [weak self] in await self?.store.refresh() }
-        store.onStatusRead = { [weak self] servers in self?.remote.statusRead(servers) }
+        store.onStatusRead = { [weak self] servers, startedAt in
+            self?.remote.statusRead(servers, readStartedAt: startedAt)
+        }
         browser.onNotice = { [weak self] message, isError in
             self?.notifier.postBrowser(message, isError: isError)
         }

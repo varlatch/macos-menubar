@@ -10,12 +10,19 @@
   already waiting still shows until settled). Uses the same plain-words
   note when `remote-renewal enable` or `session renew --remote` reports
   the rule `disabled`.
-- **Remote renewal edge cases:** `session renew --remote --cancel` with no
-  request waiting (exit 0, outcome `none`) clears any waiting row without
-  showing an error; a stale unreachable or still-pending report clears once
-  a later status poll shows the request settled; an empty or missing
-  outcome in CLI JSON falls back to the exit status wording or stderr
-  summary line.
+- **Remote renewal edge cases:** after a `--wait` run ends unreachable (69)
+  or still pending (75) with a request waiting, the app runs
+  `varlatch whoami --server <url> --json` on a bounded backoff schedule
+  (for disabled sessions too) so the request settles without ever creating
+  a new one, stopping once pending clears, the request expires, or the
+  server is removed; `session renew --remote --cancel` with no request
+  waiting (exit 0, outcome `none`) clears any waiting row without showing
+  an error, and already-denied (77) or already-expired (80) answers show as
+  those outcomes; enable/disable notices are tied to the credential they
+  were for and drop on a fresh sign-in; a stale unreachable or
+  still-pending report is pruned only by a status read started after that
+  run finished; an empty or missing outcome in CLI JSON falls back to the
+  exit status wording or stderr summary line.
 - **Edge profile pictures.** A signed-in Edge profile now shows its account
   picture instead of a letter, with a Varlatch CLI that gives it (Edge names
   the picture `Edge Profile Picture.png`).

@@ -22,6 +22,12 @@ struct FakeCLI {
         try! json.write(to: dir.appendingPathComponent("status.json"), atomically: true, encoding: .utf8)
     }
 
+    /// What `whoami` writes into `status.json` when it settles a pending
+    /// renewal (simulating the CLI's `beforeContact -> Resume`).
+    func setWhoamiStatus(_ json: String) {
+        try! json.write(to: dir.appendingPathComponent("whoami-status.json"), atomically: true, encoding: .utf8)
+    }
+
     func setProbe(_ json: String) {
         try! json.write(to: dir.appendingPathComponent("probe.json"), atomically: true, encoding: .utf8)
     }
@@ -55,6 +61,11 @@ struct FakeCLI {
     /// The `session` commands run, without `help session`.
     var sessionCalls: [String] {
         calls.filter { $0.hasPrefix("cli session ") }
+    }
+
+    /// The `whoami` commands run.
+    var whoamiCalls: [String] {
+        calls.filter { $0.hasPrefix("cli whoami ") }
     }
 
     var calls: [String] {

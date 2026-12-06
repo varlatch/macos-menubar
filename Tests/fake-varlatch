@@ -42,7 +42,12 @@
 #   FAKE_RENEW_STDERR stderr line for empty-outcome / missing-outcome (default none)
 #   FAKE_RULE         a refusal's rule (refuse; default cooldown)
 #   FAKE_RETRY_AFTER  a refusal's retryAfter (default none)
-#   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | none | approved
+#   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | none |
+#                     approved | denied | expired
+#   FAKE_WHOAMI       how `whoami` ends: ok (default) | unreachable
+#   FAKE_WHOAMI_AFTER settle whoami-status.json on this whoami call (default 1)
+#   FAKE_STATUS_GATE  filename in $dir: status snapshots status.json, touches
+#                     status-started, and waits until the gate file is removed
 #   FAKE_ENABLE       how `remote-renewal enable --no-wait --json` ends:
 #                     pending (default) | confirmed | already-enrolled |
 #                     a refusal reason (token-entry, oidc-entry,
@@ -153,11 +158,35 @@ case "${1:-}" in
       echo "Usage: varlatch <command> [options]" >&2
       exit 64
     fi
+    if [ -n "${FAKE_STATUS_GATE:-}" ] && [ "${2:-}" != "--probe" ]; then
+      out=$(cat "$dir/status.json" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}')
+      touch "$dir/status-started"
+      i=0
+      while [ -f "$dir/$FAKE_STATUS_GATE" ] && [ "$i" -lt 500 ]; do
+        sleep 0.02
+        i=$((i + 1))
+      done
+      printf '%s\n' "$out"
+      exit 0
+    fi
     if [ "${2:-}" = "--probe" ] && [ -f "$dir/probe.json" ]; then
       cat "$dir/probe.json"
     else
       cat "$dir/status.json" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}'
     fi
+    exit 0 ;;
+  whoami)
+    n=$(cat "$dir/whoami-count" 2>/dev/null || echo 0)
+    n=$((n + 1)); echo "$n" > "$dir/whoami-count"
+    if [ "${FAKE_WHOAMI:-ok}" = unreachable ]; then
+      echo "$server cannot be reached" >&2
+      exit 69
+    fi
+    after=${FAKE_WHOAMI_AFTER:-1}
+    if [ "$n" -ge "$after" ] && [ -f "$dir/whoami-status.json" ]; then
+      cp "$dir/whoami-status.json" "$dir/status.json"
+    fi
+    printf '{\n  "version": 1,\n  "server": "%s"\n}\n' "${server:-https://vl.example.com}"
     exit 0 ;;
   logout)
     if [ -n "${FAKE_LOGOUT_FAIL:-}" ]; then
@@ -201,6 +230,8 @@ case "${1:-}" in
           case "${FAKE_CANCEL:-cancelled}" in
             none) renewal none "" "" "No remote renewal request is outstanding." 0 ;;
             approved) renewal approved "" "" "Renewed session stored." 0 ;;
+            denied) renewal denied "" "" "The renewal request was denied." 77 ;;
+            expired) renewal expired "" "" "The renewal request expired before anyone answered it." 80 ;;
             *) renewal cancelled "" "" "The renewal request was cancelled." 81 ;;
           esac
         fi

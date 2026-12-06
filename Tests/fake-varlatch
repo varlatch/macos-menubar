@@ -39,6 +39,10 @@
 #                     empty-outcome | missing-outcome |
 #                     crash (exit 3, no JSON) | hang
 #   FAKE_RENEW_SLEEP  seconds it waits first (default 0)
+#   FAKE_RENEW_GATE   filename in $dir: renew copies renew-pending-status.json
+#                     (if present) into status.json, then waits until the gate
+#                     file is removed
+#   FAKE_REQUEST_ID   requestId/url suffix in renewal JSON (default rnw_test)
 #   FAKE_RENEW_RC     exit status for empty-outcome / missing-outcome (default 79)
 #   FAKE_RENEW_STDERR stderr line for empty-outcome / missing-outcome (default none)
 #   FAKE_RULE         a refusal's rule (refuse; default cooldown)
@@ -217,15 +221,16 @@ case "${1:-}" in
       exit 78
     fi
     flags=" $* "
-    page="${server:-https://vl.example.com}/me/renewals/rnw_test"
+    req_id=${FAKE_REQUEST_ID:-rnw_test}
+    page="${server:-https://vl.example.com}/me/renewals/$req_id"
     # One --json document as the CLI prints it: indented, version first.
     renewal() { # outcome rule retryAfter message exit
       local rule=null retry=null url=null
       [ -n "$2" ] && rule="\"$2\""
       [ -n "$3" ] && retry="\"$3\""
       [ "$1" != none ] && [ "$1" != not-enrolled ] && url="\"$page\""
-      printf '{\n  "version": 1,\n  "server": "%s",\n  "outcome": "%s",\n  "requestId": "rnw_test",\n  "url": %s,\n  "expiresAt": null,\n  "credentialExpiresAt": null,\n  "rule": %s,\n  "retryAfter": %s,\n  "message": "%s"\n}\n' \
-        "$server" "$1" "$url" "$rule" "$retry" "$4"
+      printf '{\n  "version": 1,\n  "server": "%s",\n  "outcome": "%s",\n  "requestId": "%s",\n  "url": %s,\n  "expiresAt": null,\n  "credentialExpiresAt": null,\n  "rule": %s,\n  "retryAfter": %s,\n  "message": "%s"\n}\n' \
+        "$server" "$1" "$req_id" "$url" "$rule" "$retry" "$4"
       exit "$5"
     }
     enrollment() { # status url rule message exit
@@ -247,6 +252,16 @@ case "${1:-}" in
             unreachable) renewal unreachable "" "" "The server cannot be reached; the request is kept." 69 ;;
             *) renewal cancelled "" "" "The renewal request was cancelled." 81 ;;
           esac
+        fi
+        if [ -f "$dir/renew-pending-status.json" ]; then
+          cp "$dir/renew-pending-status.json" "$dir/status.json"
+        fi
+        if [ -n "${FAKE_RENEW_GATE:-}" ]; then
+          i=0
+          while [ -f "$dir/$FAKE_RENEW_GATE" ] && [ "$i" -lt 500 ]; do
+            sleep 0.02
+            i=$((i + 1))
+          done
         fi
         sleep "${FAKE_RENEW_SLEEP:-0}"
         case "${FAKE_RENEW:-approve}" in

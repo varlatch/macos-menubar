@@ -128,6 +128,9 @@ public final class RemoteRenewalController: ObservableObject {
     /// attempt up to `resumeMaxDelay`.
     public var resumeBaseDelay: TimeInterval = 60
     public var resumeMaxDelay: TimeInterval = 10 * 60
+    /// Lead time before `pending.expiresAt` for the final pre-expiry `whoami`
+    /// attempt when the backoff would otherwise overshoot expiry.
+    public var resumeExpiryLead: TimeInterval = 5
     /// Current time, overridable by tests.
     public var now: () -> Date = Date.init
 
@@ -135,6 +138,8 @@ public final class RemoteRenewalController: ObservableObject {
     private struct ResumeSchedule {
         var requestKey: String
         var delay: TimeInterval
+        var lastAttemptAt: Date?
+        var scheduledFireAt: Date?
         var task: Task<Void, Never>?
         var token: UUID?
         var process: CLIProcess?
@@ -158,9 +163,11 @@ public final class RemoteRenewalController: ObservableObject {
     /// that a pending request existed.
     private var observedPending: [String: RemoteRenewalStatus.Pending] = [:]
     /// When each stored report's CLI run finished (monotonic nanoseconds),
-    /// and whether a pending request was associated with it.
+    /// whether a pending request was associated with it, and which pending
+    /// request id it belonged to.
     private var reportCompletedAt: [String: UInt64] = [:]
     private var reportHadPending: Set<String> = []
+    private var reportRequestKeys: [String: String] = [:]
     /// Which credential each notice belongs to (key present with nil value
     /// means a credential with no `credentialId`).
     private var noticeCredentials: [String: String?] = [:]
@@ -237,8 +244,11 @@ public final class RemoteRenewalController: ObservableObject {
                 observedPending[server.server] = pending
             }
             if let completedAt = reportCompletedAt[server.server], readStartedAt > completedAt,
-               server.remoteRenewal.pending != nil {
+               let pending = server.remoteRenewal.pending {
                 reportHadPending.insert(server.server)
+                if reportRequestKeys[server.server] == nil {
+                    reportRequestKeys[server.server] = pending.requestKey
+                }
             }
         }
         let keptReports = reports.filter { entry in
@@ -246,15 +256,19 @@ public final class RemoteRenewalController: ObservableObject {
                 return false
             }
             // Drop an unreachable/pending report only when a status read
-            // STARTED after that run finished shows the request settled
-            // (or the session disabled).
+            // STARTED after that run finished shows the request settled,
+            // replaced by a different pending request id, or disabled.
             if entry.value.isTransient,
                let completedAt = reportCompletedAt[entry.key],
-               readStartedAt > completedAt,
-               server.remoteRenewal.pending == nil,
-               reportHadPending.contains(entry.key) || server.remoteRenewal.disabled,
-               server.remoteRenewal.lastOutcome != nil || server.remoteRenewal.disabled {
-                return false
+               readStartedAt > completedAt {
+                if let pending = server.remoteRenewal.pending {
+                    if let expectedKey = reportRequestKeys[entry.key], pending.requestKey != expectedKey {
+                        return false
+                    }
+                } else if (reportHadPending.contains(entry.key) || server.remoteRenewal.disabled),
+                          (server.remoteRenewal.lastOutcome != nil || server.remoteRenewal.disabled) {
+                    return false
+                }
             }
             return true
         }
@@ -262,6 +276,7 @@ public final class RemoteRenewalController: ObservableObject {
             reports = keptReports
             reportCompletedAt = reportCompletedAt.filter { keptReports[$0.key] != nil }
             reportHadPending = reportHadPending.filter { keptReports[$0] != nil }
+            reportRequestKeys = reportRequestKeys.filter { keptReports[$0.key] != nil }
         }
         let keptNotices = notices.filter { entry in
             guard let server = servers.first(where: { $0.server == entry.key }) else { return false }
@@ -318,9 +333,33 @@ public final class RemoteRenewalController: ObservableObject {
         return true
     }
 
+    /// Sleep duration for the next `whoami` tick: `min(delay, expiresAt - now - resumeExpiryLead)`
+    /// (never below 0), so backoff never skips the final attempt before expiry
+    /// while avoiding a tight loop once an attempt has already run inside the
+    /// pre-expiry lead window.
+    private func effectiveResumeDelay(for schedule: ResumeSchedule, pending: RemoteRenewalStatus.Pending, now: Date) -> TimeInterval {
+        var sleep = max(0, schedule.delay)
+        if let expiresAt = pending.expiresAt {
+            let leadTime = expiresAt.addingTimeInterval(-resumeExpiryLead)
+            let untilLead = leadTime.timeIntervalSince(now)
+            if untilLead > 0 {
+                sleep = min(sleep, untilLead)
+            } else {
+                let attemptedInWindow = schedule.lastAttemptAt.map { $0 >= leadTime } ?? false
+                if !attemptedInWindow {
+                    sleep = 0
+                } else {
+                    sleep = max(sleep, expiresAt.timeIntervalSince(now))
+                }
+            }
+        }
+        return sleep
+    }
+
     /// Ensures every server with `needsResume` has a `whoami` tick armed,
-    /// resetting backoff when the pending request id changes. Never tears a
-    /// schedule down permanently when `needsResume` is temporarily false.
+    /// resetting backoff when the pending request id changes and clamping the
+    /// fire time before `pending.expiresAt`. Never tears a schedule down
+    /// permanently when `needsResume` is temporarily false.
     private func reconcileResume(now: Date) {
         guard !quitting else { return }
         for server in servers {
@@ -334,26 +373,38 @@ public final class RemoteRenewalController: ObservableObject {
                     existing.task?.cancel()
                     existing.task = nil
                     existing.token = nil
+                    existing.scheduledFireAt = nil
                     existing.requestKey = reqKey
                     existing.delay = resumeBaseDelay
+                    existing.lastAttemptAt = nil
                     resumeSchedules[address] = existing
+                } else if existing.task != nil, existing.process == nil {
+                    let target = now.addingTimeInterval(effectiveResumeDelay(for: existing, pending: pending, now: now))
+                    if let scheduled = existing.scheduledFireAt, scheduled > target.addingTimeInterval(0.05) {
+                        existing.task?.cancel()
+                        existing.task = nil
+                        existing.token = nil
+                        existing.scheduledFireAt = nil
+                        resumeSchedules[address] = existing
+                    }
                 }
-                if existing.task == nil, existing.process == nil {
-                    armResumeTick(for: address)
+                if resumeSchedules[address]?.task == nil, resumeSchedules[address]?.process == nil {
+                    armResumeTick(for: address, pending: pending, now: now)
                 }
             } else {
                 resumeSchedules[address] = ResumeSchedule(requestKey: reqKey, delay: resumeBaseDelay)
-                armResumeTick(for: address)
+                armResumeTick(for: address, pending: pending, now: now)
             }
         }
     }
 
-    private func armResumeTick(for address: String) {
+    private func armResumeTick(for address: String, pending: RemoteRenewalStatus.Pending, now: Date) {
         guard !quitting, var schedule = resumeSchedules[address],
               schedule.task == nil, schedule.process == nil else { return }
         let token = UUID()
-        let delay = schedule.delay
+        let delay = effectiveResumeDelay(for: schedule, pending: pending, now: now)
         schedule.token = token
+        schedule.scheduledFireAt = now.addingTimeInterval(delay)
         schedule.task = Task { [weak self] in
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -362,6 +413,7 @@ public final class RemoteRenewalController: ObservableObject {
                   self.resumeSchedules[address]?.token == token else { return }
             self.resumeSchedules[address]?.task = nil
             self.resumeSchedules[address]?.token = nil
+            self.resumeSchedules[address]?.scheduledFireAt = nil
             await self.resumeTick(for: address)
         }
         resumeSchedules[address] = schedule
@@ -386,11 +438,12 @@ public final class RemoteRenewalController: ObservableObject {
         if let existingKey = resumeSchedules[address]?.requestKey, existingKey != pending.requestKey {
             resumeSchedules[address]?.requestKey = pending.requestKey
             resumeSchedules[address]?.delay = resumeBaseDelay
+            resumeSchedules[address]?.lastAttemptAt = nil
         }
         guard needsResume(for: server, now: currentNow) else {
             // An action (wait / cancel / disable / enable / cleanup) is in
             // flight: skip this tick without tearing down the schedule.
-            armResumeTick(for: address)
+            armResumeTick(for: address, pending: pending, now: currentNow)
             return
         }
         guard let cli = cli() else { return }
@@ -409,6 +462,7 @@ public final class RemoteRenewalController: ObservableObject {
         guard !quitting else { return }
         if !result.signaled || result.timedOut {
             if var schedule = resumeSchedules[address] {
+                schedule.lastAttemptAt = now()
                 let maxDelay = max(resumeBaseDelay, resumeMaxDelay)
                 schedule.delay = min(max(schedule.delay * 2, resumeBaseDelay), maxDelay)
                 resumeSchedules[address] = schedule
@@ -448,16 +502,32 @@ public final class RemoteRenewalController: ObservableObject {
         }
     }
 
+    /// Terminates an in-flight `--wait` child for `address` and waits for it
+    /// to exit (one CLI child per server).
+    private func stopRunningWait(for address: String) async {
+        startingWait.remove(address)
+        if let process = runs.removeValue(forKey: address) {
+            waiting.remove(address)
+            process.terminate()
+            _ = await process.wait()
+        } else {
+            waiting.remove(address)
+        }
+    }
+
     private func setReport(_ report: RemoteRenewalReport?, for address: String,
-                           completedAt: UInt64? = nil, hadPending: Bool = false) {
+                           completedAt: UInt64? = nil, hadPending: Bool = false,
+                           requestKey: String? = nil) {
         if let report {
             reports[address] = report
             reportCompletedAt[address] = completedAt ?? DispatchTime.now().uptimeNanoseconds
             if hadPending { reportHadPending.insert(address) } else { reportHadPending.remove(address) }
+            reportRequestKeys[address] = requestKey
         } else {
             reports[address] = nil
             reportCompletedAt[address] = nil
             reportHadPending.remove(address)
+            reportRequestKeys[address] = nil
         }
     }
 
@@ -517,8 +587,8 @@ public final class RemoteRenewalController: ObservableObject {
         }
         let address = server.server
         let credentialId = server.credentialId
-        let startedWithPending = server.remoteRenewal.pending != nil
-        observedPending[address] = server.remoteRenewal.pending
+        let startedPending = server.remoteRenewal.pending
+        observedPending[address] = startedPending
         let process = CLIProcess(executable: cli.path,
                                  arguments: ["session", "renew", "--remote", "--server", address, "--wait", "--json"],
                                  environment: cli.environment)
@@ -547,9 +617,10 @@ public final class RemoteRenewalController: ObservableObject {
                 if report.isNone {
                     self.setReport(nil, for: address)
                 } else {
-                    if report.url == nil { report.url = observed?.url }
-                    let hadPending = startedWithPending || report.url != nil || report.requestId != nil || observed != nil
-                    self.setReport(report, for: address, completedAt: completedAt, hadPending: hadPending)
+                    if report.url == nil { report.url = observed?.url ?? startedPending?.url }
+                    let reqKey = observed?.requestKey ?? startedPending?.requestKey ?? report.requestKey
+                    let hadPending = startedPending != nil || report.url != nil || report.requestId != nil || observed != nil
+                    self.setReport(report, for: address, completedAt: completedAt, hadPending: hadPending, requestKey: reqKey)
                 }
             }
             await self.readStatusAgain()
@@ -563,19 +634,11 @@ public final class RemoteRenewalController: ObservableObject {
         guard capability.renew, busy[address] == nil else { return }
         let server = servers.first { $0.server == address }
         let credentialId = server?.credentialId
-        let startedWithPending = server?.remoteRenewal.pending != nil
+        let startedPending = server?.remoteRenewal.pending
         let observed = observedPending.removeValue(forKey: address)
-        startingWait.remove(address)
         busy[address] = .cancelling
         await stopRunningWhoami(for: address)
-        if let process = runs[address] {
-            runs[address] = nil
-            waiting.remove(address)
-            process.terminate()
-            _ = await process.wait()
-        } else {
-            waiting.remove(address)
-        }
+        await stopRunningWait(for: address)
         guard let cli = cli() else {
             busy[address] = nil
             reconcileResume(now: now())
@@ -588,9 +651,10 @@ public final class RemoteRenewalController: ObservableObject {
         if report.isNone {
             setReport(nil, for: address)
         } else {
-            if report.url == nil { report.url = observed?.url }
-            let hadPending = startedWithPending || report.url != nil || report.requestId != nil || observed != nil
-            setReport(report, for: address, completedAt: completedAt, hadPending: hadPending)
+            if report.url == nil { report.url = observed?.url ?? startedPending?.url }
+            let reqKey = observed?.requestKey ?? startedPending?.requestKey ?? report.requestKey
+            let hadPending = startedPending != nil || report.url != nil || report.requestId != nil || observed != nil
+            setReport(report, for: address, completedAt: completedAt, hadPending: hadPending, requestKey: reqKey)
         }
         await readStatusAgain()
         busy[address] = nil
@@ -610,6 +674,7 @@ public final class RemoteRenewalController: ObservableObject {
         busy[address] = .enabling
         setNotice(nil, for: address)
         await stopRunningWhoami(for: address)
+        await stopRunningWait(for: address)
         let result = await CLIProcess.run(cli.path, ["session", "remote-renewal", "enable", "--server", address, "--no-wait", "--json"],
                                           environment: cli.environment, timeout: commandTimeout)
         let report = EnrollmentReport.from(result)
@@ -645,12 +710,13 @@ public final class RemoteRenewalController: ObservableObject {
     }
 
     /// `remote-renewal disable`: no more requests for this session. Stops
-    /// any running `whoami` or enrollment confirmation child first.
+    /// any running `whoami`, `--wait`, or enrollment confirmation child first.
     public func disable(_ address: String) async {
         guard capability.enroll, busy[address] == nil, let cli = cli() else { return }
         busy[address] = .disabling
         setNotice(nil, for: address)
         await stopRunningWhoami(for: address)
+        await stopRunningWait(for: address)
         if let process = enrollRuns[address] {
             enrollRuns[address] = nil
             enrollments[address] = nil
@@ -673,6 +739,9 @@ public final class RemoteRenewalController: ObservableObject {
         setNotice(nil, for: address)
         for serverAddress in Array(resumeSchedules.keys) {
             await stopRunningWhoami(for: serverAddress)
+        }
+        for serverAddress in Set(runs.keys).union(startingWait) {
+            await stopRunningWait(for: serverAddress)
         }
         let result = await CLIProcess.run(cli.path, ["session", "cleanup", "--json"], environment: cli.environment,
                                           timeout: cleanupTimeout)
@@ -735,7 +804,18 @@ public final class RemoteRenewalController: ObservableObject {
         let remote = server.remoteRenewal
         let running = runs[address] != nil || startingWait.contains(address)
         let pending = remote.pending != nil
-        let report = reports[address].flatMap { $0.credentialId == server.credentialId ? $0 : nil }
+        let report = reports[address].flatMap { candidate -> RemoteRenewalReport? in
+            guard candidate.credentialId == server.credentialId else { return nil }
+            // A 69/75 explanation belongs to its request id: never show it
+            // on a row whose pending request id differs.
+            if candidate.isTransient,
+               let pending = remote.pending,
+               let expectedKey = reportRequestKeys[address],
+               pending.requestKey != expectedKey {
+                return nil
+            }
+            return candidate
+        }
         var row = Row()
         row.working = running || busy[address] != nil
         if capability.enroll {

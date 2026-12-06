@@ -28,6 +28,12 @@ struct FakeCLI {
         try! json.write(to: dir.appendingPathComponent("whoami-status.json"), atomically: true, encoding: .utf8)
     }
 
+    /// What `session renew --remote --wait` writes into `status.json` right
+    /// after starting (simulating the CLI recording the pending request).
+    func setRenewPendingStatus(_ json: String) {
+        try! json.write(to: dir.appendingPathComponent("renew-pending-status.json"), atomically: true, encoding: .utf8)
+    }
+
     func setProbe(_ json: String) {
         try! json.write(to: dir.appendingPathComponent("probe.json"), atomically: true, encoding: .utf8)
     }

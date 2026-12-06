@@ -12,6 +12,9 @@ private enum Remote {
     static let disabledPending = #"{"enrolled":true,"disabled":true,"pending":{"requestedAt":"2026-12-05T10:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","url":"\#(page)"},"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"#
     static let disabledCancelled = #"{"enrolled":true,"disabled":true,"pending":null,"lastOutcome":"cancelled","retryAfter":null,"chainEndPending":false}"#
     static let pending = #"{"enrolled":true,"pending":{"requestedAt":"2026-12-05T10:00:00.000Z","expiresAt":"2099-01-01T00:00:00.000Z","url":"\#(page)"},"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"#
+    static func pending(url: String = page, expiresAt: Date) -> String {
+        #"{"enrolled":true,"pending":{"requestedAt":"2026-12-05T10:00:00.000Z","expiresAt":"\#(iso(expiresAt))","url":"\#(url)"},"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"#
+    }
     static func outcome(_ outcome: String, retryAfter: String? = nil) -> String {
         let retry = retryAfter.map { "\"\($0)\"" } ?? "null"
         return #"{"enrolled":true,"pending":null,"lastOutcome":"\#(outcome)","retryAfter":\#(retry),"chainEndPending":false}"#
@@ -611,17 +614,17 @@ struct RemoteRenewalControllerTests {
     @Test func disableFailingWhileResumeTickFiresStillContinuesResume() async {
         // (c) Disable failing while a resume tick fires skips that tick
         // without tearing down the schedule, then resume continues via `whoami`.
-        fake.set(["FAKE_RENEW": "unreachable", "FAKE_DISABLE": "unreachable", "FAKE_DISABLE_SLEEP": "0.2"])
+        fake.set(["FAKE_RENEW": "unreachable", "FAKE_DISABLE": "unreachable", "FAKE_DISABLE_SLEEP": "0.45"])
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
         fake.setWhoamiStatus(FakeCLI.status(FakeCLI.server(a, credentialId: "crd_2", remote: Remote.enrolled)))
         let (store, remote) = await setUp()
-        remote.resumeBaseDelay = 0.05
-        remote.resumeMaxDelay = 0.1
+        remote.resumeBaseDelay = 0.15
+        remote.resumeMaxDelay = 0.25
         await store.refresh()
         await remote.waitUntilIdle()
         #expect(fake.whoamiCalls.isEmpty)
 
-        // Start disable right away; the 50ms resume tick fires during the 200ms
+        // Start disable right away; the 150ms resume tick fires during the 450ms
         // disable call, skips without calling `whoami`, and then continues once
         // disable finishes (failed).
         await remote.disable(a)
@@ -640,23 +643,29 @@ struct RemoteRenewalControllerTests {
         remote.stopAll()
     }
 
-    @Test func unreachableWithNullURLAfterPageReadRemembersLinkAndSettlesToDenied() async {
+    @Test func unreachableWithNullURLAfterPageReadRemembersLinkAndSettlesToDenied() async throws {
         // (d) `--wait` ends 69 with null URL after the page read observed a
         // pending request: the row still keeps its link and resumes, and a
         // denial recorded by another contact shows as denied, not unreachable.
-        fake.set(["FAKE_RENEW": "unreachable-no-url", "FAKE_RENEW_SLEEP": "0.25"])
+        // Gated so `--wait` cannot finish before the page read runs on slow CI.
+        let gate = fake.dir.appendingPathComponent("renew-gate")
+        try "".write(to: gate, atomically: true, encoding: .utf8)
+        fake.set(["FAKE_RENEW": "unreachable-no-url", "FAKE_RENEW_GATE": "renew-gate"])
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.enrolled)))
+        fake.setRenewPendingStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.pending)))
         let (store, remote) = await setUp()
         remote.pageReadDelay = 0.05
         remote.resumeBaseDelay = 60
         await store.refresh()
         #expect(remote.waiting == [a])
 
-        // Request is now pending in the journal when the 50ms page read fires.
-        fake.setStatus(FakeCLI.status(FakeCLI.server(a, expiresIn: 1, expiring: true, remote: Remote.pending)))
+        // Wait until the page read observes the pending request while `--wait`
+        // is still gated and running.
         #expect(await eventually { store.servers.first?.remoteRenewal.pending?.url == page })
+        #expect(remote.waiting == [a])
 
-        // Wait for `--wait` to finish with 69 and null URL.
+        // Release `--wait` to exit 69 with null URL.
+        try? FileManager.default.removeItem(at: gate)
         await remote.waitUntilIdle()
         #expect(remote.reports[a]?.outcome == "unreachable")
         #expect(remote.reports[a]?.url == page)
@@ -672,6 +681,110 @@ struct RemoteRenewalControllerTests {
         row = remote.row(for: store.servers[0])
         #expect(row.line == "Denied on another device" && row.isError && !row.cancel && row.notice == nil)
         remote.stopAll()
+    }
+
+    @Test func resumeClampsBeforeExpiryForStillPendingAndFailedCancel() async {
+        // 1) Exit 75 (still pending) with ~10s left and the real 60s backoff
+        // clamps to `expiresAt - now - 5s`, so `whoami` runs before expiry
+        // instead of sleeping 60s past it.
+        let cli1 = FakeCLI()
+        let expiresSoon = Date().addingTimeInterval(10)
+        cli1.set(["FAKE_RENEW": "pending"])
+        cli1.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending(expiresAt: expiresSoon))))
+        cli1.setWhoamiStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.outcome("expired"))))
+        let store1 = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: cli1.environment,
+                                  home: cli1.dir.path)
+        let remote1 = RemoteRenewalController { store1.resolveCLI() }
+        remote1.pageReadDelay = 0.05
+        remote1.resumeBaseDelay = 60
+        remote1.resumeMaxDelay = 600
+        remote1.refreshStatus = { await store1.refresh() }
+        store1.onStatusRead = { remote1.statusRead($0, readStartedAt: $1) }
+        await remote1.checkCapability(version: Version(0, 58, 0))
+        await store1.refresh()
+        await remote1.waitUntilIdle()
+        // Should settle well before `expiresSoon` (at ~5s, not 60s).
+        #expect(await eventually(9) {
+            store1.servers.first?.remoteRenewal.pending == nil
+                && store1.servers.first?.remoteRenewal.lastOutcome == "expired"
+        })
+        #expect(Date() < expiresSoon)
+        #expect(cli1.whoamiCalls == ["cli whoami --server \(a) --json"])
+        #expect(remote1.row(for: store1.servers[0]).line == "Expired before anyone approved it")
+        remote1.stopAll()
+
+        // 2) Failed Cancel (69) near expiry (~5.2s left) with 60s backoff does
+        // not push `whoami` past expiry; it runs before expiry and settles.
+        let cli2 = FakeCLI()
+        let expiresNear = Date().addingTimeInterval(5.2)
+        cli2.set(["FAKE_RENEW": "hang"])
+        cli2.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending(expiresAt: expiresNear))))
+        cli2.setWhoamiStatus(FakeCLI.status(FakeCLI.server(a, credentialId: "crd_2", remote: Remote.enrolled)))
+        let store2 = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: cli2.environment,
+                                  home: cli2.dir.path)
+        let remote2 = RemoteRenewalController { store2.resolveCLI() }
+        remote2.pageReadDelay = 0.05
+        remote2.resumeBaseDelay = 60
+        remote2.resumeMaxDelay = 600
+        remote2.refreshStatus = { await store2.refresh() }
+        store2.onStatusRead = { remote2.statusRead($0, readStartedAt: $1) }
+        await remote2.checkCapability(version: Version(0, 58, 0))
+        await store2.refresh()
+        #expect(await eventually { cli2.sessionCalls.count == 1 })
+        cli2.set(["FAKE_RENEW": "hang", "FAKE_CANCEL": "unreachable"])
+        await remote2.cancel(a)
+        #expect(await eventually(4) {
+            store2.servers.first?.credentialId == "crd_2"
+                && store2.servers.first?.remoteRenewal.pending == nil
+        })
+        #expect(Date() < expiresNear)
+        #expect(cli2.whoamiCalls == ["cli whoami --server \(a) --json"])
+        remote2.stopAll()
+    }
+
+    @Test func transientExplanationIsTiedToItsRequestId() async {
+        // A 69/75 explanation belongs to its request id and must never show on
+        // a row whose pending request id differs (e.g. a replacement request
+        // created elsewhere).
+        let page2 = "https://a.example.com/me/renewals/rnw_2"
+        for (variant, expectedNotice) in [("unreachable", "Server unreachable: the request is kept"),
+                                          ("pending", "Still waiting for approval")] {
+            let cli = FakeCLI()
+            cli.set(["FAKE_RENEW": variant, "FAKE_REQUEST_ID": "rnw_1"])
+            cli.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+            let store = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: cli.environment,
+                                     home: cli.dir.path)
+            let remote = RemoteRenewalController { store.resolveCLI() }
+            remote.pageReadDelay = 0.05
+            remote.resumeBaseDelay = 60
+            remote.refreshStatus = { await store.refresh() }
+            store.onStatusRead = { remote.statusRead($0, readStartedAt: $1) }
+            await remote.checkCapability(version: Version(0, 58, 0))
+            await store.refresh()
+            await remote.waitUntilIdle()
+            var row = remote.row(for: store.servers[0])
+            #expect(row.link == page && row.notice == expectedNotice, "\(variant)")
+
+            // Even before statusRead prunes it, row(for:) hides the old
+            // request's explanation on a different pending request id.
+            let replacement = ServerStatus(
+                server: a, credentialId: "crd_x",
+                remoteRenewal: RemoteRenewalStatus(
+                    enrolled: true,
+                    pending: .init(expiresAt: Date().addingTimeInterval(600), url: page2)))
+            row = remote.row(for: replacement)
+            #expect(row.line == RemoteRenewalWords.waiting && row.link == page2 && row.notice == nil, "\(variant)")
+
+            // Once statusRead sees the replacement pending request, the old
+            // transient report is pruned as well.
+            cli.setStatus(FakeCLI.status(FakeCLI.server(
+                a, remote: Remote.pending(url: page2, expiresAt: Date().addingTimeInterval(600)))))
+            await store.refresh()
+            #expect(remote.reports[a] == nil, "\(variant)")
+            row = remote.row(for: store.servers[0])
+            #expect(row.line == RemoteRenewalWords.waiting && row.link == page2 && row.notice == nil, "\(variant)")
+            remote.stopAll()
+        }
     }
 
     @Test func disabledSessionBehaviour() async {

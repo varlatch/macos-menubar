@@ -25,11 +25,20 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
             url = try? c.decodeIfPresent(String.self, forKey: .url)
         }
 
-        /// Stable identity for this waiting request: its page URL (which
-        /// carries `/me/renewals/<id>`), falling back to its timestamps.
+        /// Stable identity for this waiting request: the request id from its
+        /// `/me/renewals/<id>` page URL when present, else the URL or timestamps.
         public var requestKey: String {
-            if let url = RemoteRenewalWords.nonEmpty(url) { return url }
+            if let url = RemoteRenewalWords.nonEmpty(url) {
+                if let id = RemoteRenewalStatus.Pending.requestId(from: url) { return id }
+                return url
+            }
             return "\(requestedAt?.timeIntervalSince1970 ?? 0)|\(expiresAt?.timeIntervalSince1970 ?? 0)"
+        }
+
+        static func requestId(from url: String) -> String? {
+            guard let range = url.range(of: "/me/renewals/"), range.upperBound < url.endIndex else { return nil }
+            let tail = String(url[range.upperBound...])
+            return tail.isEmpty ? nil : tail
         }
 
         enum CodingKeys: String, CodingKey { case requestedAt, expiresAt, url }
@@ -157,6 +166,15 @@ public struct RemoteRenewalReport: Equatable, Sendable {
                                    exitCode: result.exitCode,
                                    detail: RemoteRenewalWords.summary(result) ?? RemoteRenewalWords.nonEmpty(document?.message),
                                    credentialId: credentialId)
+    }
+
+    /// Request identity matching `RemoteRenewalStatus.Pending.requestKey`.
+    public var requestKey: String? {
+        if let id = RemoteRenewalWords.nonEmpty(requestId) { return id }
+        if let url = RemoteRenewalWords.nonEmpty(url) {
+            return RemoteRenewalStatus.Pending.requestId(from: url) ?? url
+        }
+        return nil
     }
 
     /// The outcome in plain words.

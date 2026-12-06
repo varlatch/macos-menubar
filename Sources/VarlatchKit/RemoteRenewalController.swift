@@ -111,6 +111,9 @@ public final class RemoteRenewalController: ObservableObject {
 
     /// Reads `status --json` again; the store then calls `statusRead`.
     public var refreshStatus: (@MainActor () async -> Void)?
+    /// Reports whether an external user action (sign-in / Renew or logout)
+    /// is running for a server so background `whoami` skips while it runs.
+    public var isExternalActionActive: (@MainActor (String) -> Bool)?
 
     /// `--wait` waits up to 10 minutes from the request, plus the CLI's own
     /// server contacts.
@@ -142,6 +145,10 @@ public final class RemoteRenewalController: ObservableObject {
     private var asking: [String: Task<Capability?, Never>] = [:]
     private var capabilityKey: String?
     private var runs: [String: CLIProcess] = [:]
+    /// Servers stopping an in-flight `whoami` before starting `--wait`.
+    private var startingWait: Set<String> = []
+    /// Servers currently terminating an in-flight `whoami` child.
+    private var stoppingWhoami: Set<String> = []
     private var enrollRuns: [String: CLIProcess] = [:]
     /// Level-triggered `whoami` resume schedulers, keyed by server address
     /// with per-request-id backoff reset.
@@ -274,11 +281,13 @@ public final class RemoteRenewalController: ObservableObject {
         guard capability.renew, statusSeen, !quitting else { return }
         let currentNow = now ?? self.now()
         for server in servers {
-            guard runs[server.server] == nil, busy[server.server] == nil else { continue }
+            guard runs[server.server] == nil, !startingWait.contains(server.server),
+                  busy[server.server] == nil else { continue }
             let key = Self.key(server)
             let remote = server.remoteRenewal
-            if !startupDone, remote.pending != nil {
-                // Finish what was asked before the app started.
+            if !startupDone, remote.pending != nil, !remote.disabled {
+                // Finish what was asked before the app started (a disabled
+                // server uses the `whoami` resume instead, never `renew --remote`).
                 asked.insert(key)
                 startWait(server)
             } else if remote.enrolled, !remote.disabled, remote.pending == nil, remote.lastOutcome == nil, !remote.chainEndPending,
@@ -298,7 +307,11 @@ public final class RemoteRenewalController: ObservableObject {
         guard capability.renew, statusSeen, !quitting else { return false }
         guard let pending = server.remoteRenewal.pending else { return false }
         if let expiresAt = pending.expiresAt, expiresAt <= now { return false }
-        guard runs[server.server] == nil, busy[server.server] == nil, enrollRuns[server.server] == nil else {
+        let address = server.server
+        guard runs[address] == nil, !startingWait.contains(address),
+              !stoppingWhoami.contains(address),
+              busy[address] == nil, enrollRuns[address] == nil,
+              !(isExternalActionActive?(address) ?? false) else {
             return false
         }
         guard startupDone else { return false }
@@ -386,18 +399,53 @@ public final class RemoteRenewalController: ObservableObject {
                                  environment: cli.environment)
         resumeSchedules[address]?.process = process
         process.start(timeout: commandTimeout)
-        _ = await process.wait()
-        if resumeSchedules[address]?.process === process {
-            resumeSchedules[address]?.process = nil
+        let result = await process.wait()
+        guard resumeSchedules[address]?.process === process else {
+            // Terminated by a user action (or stopAll): do not advance
+            // backoff or race a status read against the action.
+            return
         }
+        resumeSchedules[address]?.process = nil
         guard !quitting else { return }
-        if var schedule = resumeSchedules[address] {
-            let maxDelay = max(resumeBaseDelay, resumeMaxDelay)
-            schedule.delay = min(max(schedule.delay * 2, resumeBaseDelay), maxDelay)
-            resumeSchedules[address] = schedule
+        if !result.signaled || result.timedOut {
+            if var schedule = resumeSchedules[address] {
+                let maxDelay = max(resumeBaseDelay, resumeMaxDelay)
+                schedule.delay = min(max(schedule.delay * 2, resumeBaseDelay), maxDelay)
+                resumeSchedules[address] = schedule
+            }
+            await readStatusAgain()
+            reconcileResume(now: now())
         }
-        await readStatusAgain()
-        reconcileResume(now: now())
+    }
+
+    /// Whether a background `whoami` child is currently running for `address`.
+    public func hasRunningWhoami(for address: String) -> Bool {
+        resumeSchedules[address]?.process != nil
+    }
+
+    /// Terminates an in-flight background `whoami` child for `address` and
+    /// waits for it to exit, keeping the server's resume schedule intact so
+    /// a failed action can still continue resuming afterwards.
+    public func stopRunningWhoami(for address: String) async {
+        guard let process = resumeSchedules[address]?.process else { return }
+        resumeSchedules[address]?.process = nil
+        stoppingWhoami.insert(address)
+        defer { stoppingWhoami.remove(address) }
+        process.terminate()
+        _ = await process.wait()
+    }
+
+    /// Records an action's failure notice against the credential stored now
+    /// (after the action's status refresh), so a credential change during
+    /// that same action never suppresses its failure notice, while a later
+    /// fresh sign-in still drops it.
+    private func recordActionNotice(_ text: String?, for address: String) {
+        guard let text else { return }
+        if let server = servers.first(where: { $0.server == address }) {
+            setNotice(text, for: address, credentialId: server.credentialId)
+        } else if !statusSeen {
+            setNotice(text, for: address, credentialId: nil)
+        }
     }
 
     private func setReport(_ report: RemoteRenewalReport?, for address: String,
@@ -432,7 +480,8 @@ public final class RemoteRenewalController: ObservableObject {
     /// **Ask on Phone**: a request made by hand, or the waiting one checked
     /// again. Not while a run is under way, when disabled, nor before `retryAfter`.
     public func askOnPhone(_ address: String, now: Date = Date()) {
-        guard capability.renew, !quitting, runs[address] == nil, busy[address] == nil,
+        guard capability.renew, !quitting, runs[address] == nil, !startingWait.contains(address),
+              busy[address] == nil,
               let server = servers.first(where: { $0.server == address }),
               !server.remoteRenewal.disabled else { return }
         if let after = retryAfter(for: server), after > now { return }
@@ -441,7 +490,31 @@ public final class RemoteRenewalController: ObservableObject {
     }
 
     private func startWait(_ server: ServerStatus) {
-        guard let cli = cli() else { return }
+        let address = server.server
+        if hasRunningWhoami(for: address) {
+            // Stop the running background `whoami` first (one CLI child per
+            // server), then launch `--wait`.
+            startingWait.insert(address)
+            waiting.insert(address)
+            setReport(nil, for: address)
+            setNotice(nil, for: address)
+            Task { [weak self] in
+                guard let self else { return }
+                await self.stopRunningWhoami(for: address)
+                guard !self.quitting, self.startingWait.remove(address) != nil else { return }
+                let latest = self.servers.first(where: { $0.server == address }) ?? server
+                self.launchWait(latest)
+            }
+            return
+        }
+        launchWait(server)
+    }
+
+    private func launchWait(_ server: ServerStatus) {
+        guard let cli = cli() else {
+            waiting.remove(server.server)
+            return
+        }
         let address = server.server
         let credentialId = server.credentialId
         let startedWithPending = server.remoteRenewal.pending != nil
@@ -484,19 +557,24 @@ public final class RemoteRenewalController: ObservableObject {
         }
     }
 
-    /// **Cancel**: stops the `--wait` run, then cancels the request.
+    /// **Cancel**: stops any running `whoami` and `--wait` child, then
+    /// cancels the request.
     public func cancel(_ address: String) async {
         guard capability.renew, busy[address] == nil else { return }
         let server = servers.first { $0.server == address }
         let credentialId = server?.credentialId
         let startedWithPending = server?.remoteRenewal.pending != nil
         let observed = observedPending.removeValue(forKey: address)
+        startingWait.remove(address)
         busy[address] = .cancelling
+        await stopRunningWhoami(for: address)
         if let process = runs[address] {
             runs[address] = nil
             waiting.remove(address)
             process.terminate()
             _ = await process.wait()
+        } else {
+            waiting.remove(address)
         }
         guard let cli = cli() else {
             busy[address] = nil
@@ -514,9 +592,9 @@ public final class RemoteRenewalController: ObservableObject {
             let hadPending = startedWithPending || report.url != nil || report.requestId != nil || observed != nil
             setReport(report, for: address, completedAt: completedAt, hadPending: hadPending)
         }
-        busy[address] = nil
         await readStatusAgain()
-        reconcileResume(now: now())
+        busy[address] = nil
+        evaluate()
     }
 
     /// The **Remote Renewal** switch.
@@ -529,24 +607,23 @@ public final class RemoteRenewalController: ObservableObject {
     /// then `enable --json` waits for the confirmation in the background.
     public func enable(_ address: String) async {
         guard capability.enroll, !quitting, busy[address] == nil, enrollRuns[address] == nil, let cli = cli() else { return }
-        let credentialId = servers.first { $0.server == address }?.credentialId
         busy[address] = .enabling
         setNotice(nil, for: address)
+        await stopRunningWhoami(for: address)
         let result = await CLIProcess.run(cli.path, ["session", "remote-renewal", "enable", "--server", address, "--no-wait", "--json"],
                                           environment: cli.environment, timeout: commandTimeout)
         let report = EnrollmentReport.from(result)
-        busy[address] = nil
         if report.isPending, let url = report.url {
             enrollments[address] = Enrollment(url: url, expiresAt: report.expiresAt)
-            waitForEnrollment(address, credentialId: credentialId, expiresAt: report.expiresAt)
-        } else if let text = report.text {
-            setNotice(text, for: address, credentialId: credentialId)
+            waitForEnrollment(address, expiresAt: report.expiresAt)
         }
         await readStatusAgain()
-        reconcileResume(now: now())
+        if !report.isPending { recordActionNotice(report.text, for: address) }
+        busy[address] = nil
+        evaluate()
     }
 
-    private func waitForEnrollment(_ address: String, credentialId: String?, expiresAt: Date?) {
+    private func waitForEnrollment(_ address: String, expiresAt: Date?) {
         guard let cli = cli() else { return }
         let process = CLIProcess(executable: cli.path,
                                  arguments: ["session", "remote-renewal", "enable", "--server", address, "--json"],
@@ -560,52 +637,49 @@ public final class RemoteRenewalController: ObservableObject {
             guard let self, self.enrollRuns[address] === process else { return }
             self.enrollRuns[address] = nil
             self.enrollments[address] = nil
-            if !result.signaled || result.timedOut, let text = EnrollmentReport.from(result).text {
-                self.setNotice(text, for: address, credentialId: credentialId)
-            }
+            let text = (!result.signaled || result.timedOut) ? EnrollmentReport.from(result).text : nil
             await self.readStatusAgain()
-            self.reconcileResume(now: self.now())
+            self.recordActionNotice(text, for: address)
+            self.evaluate()
         }
     }
 
     /// `remote-renewal disable`: no more requests for this session. Stops
-    /// waiting for an enrollment's confirmation first.
+    /// any running `whoami` or enrollment confirmation child first.
     public func disable(_ address: String) async {
         guard capability.enroll, busy[address] == nil, let cli = cli() else { return }
-        let credentialId = servers.first { $0.server == address }?.credentialId
+        busy[address] = .disabling
+        setNotice(nil, for: address)
+        await stopRunningWhoami(for: address)
         if let process = enrollRuns[address] {
             enrollRuns[address] = nil
             enrollments[address] = nil
             process.terminate()
             _ = await process.wait()
         }
-        busy[address] = .disabling
-        setNotice(nil, for: address)
         let result = await CLIProcess.run(cli.path, ["session", "remote-renewal", "disable", "--server", address],
                                           environment: cli.environment, timeout: commandTimeout)
-        busy[address] = nil
-        if let text = RemoteRenewalWords.disable(result) {
-            setNotice(text, for: address, credentialId: credentialId)
-        }
         await readStatusAgain()
-        reconcileResume(now: now())
+        recordActionNotice(RemoteRenewalWords.disable(result), for: address)
+        busy[address] = nil
+        evaluate()
     }
 
     /// **Clean Up Now**: `session cleanup`, which retries ending every
     /// server's earlier chains (the CLI has no per-server form).
     public func cleanUp(_ address: String) async {
         guard capability.cleanup, busy[address] == nil, let cli = cli() else { return }
-        let credentialId = servers.first { $0.server == address }?.credentialId
         busy[address] = .cleaningUp
         setNotice(nil, for: address)
+        for serverAddress in Array(resumeSchedules.keys) {
+            await stopRunningWhoami(for: serverAddress)
+        }
         let result = await CLIProcess.run(cli.path, ["session", "cleanup", "--json"], environment: cli.environment,
                                           timeout: cleanupTimeout)
-        busy[address] = nil
-        if let text = RemoteRenewalWords.cleanup(result) {
-            setNotice(text, for: address, credentialId: credentialId)
-        }
         await readStatusAgain()
-        reconcileResume(now: now())
+        recordActionNotice(RemoteRenewalWords.cleanup(result), for: address)
+        busy[address] = nil
+        evaluate()
     }
 
     /// Reads `status --json` again after a command. Counted, so
@@ -621,6 +695,7 @@ public final class RemoteRenewalController: ObservableObject {
     /// request stays with the CLI and is finished at the next start.
     public func stopAll() {
         quitting = true
+        startingWait.removeAll()
         for schedule in resumeSchedules.values {
             schedule.task?.cancel()
             schedule.process?.terminate()
@@ -636,7 +711,7 @@ public final class RemoteRenewalController: ObservableObject {
     public func waitUntilIdle() async {
         while true {
             let open = Array(runs.values) + Array(enrollRuns.values) + resumeSchedules.values.compactMap(\.process)
-            if open.isEmpty, busy.isEmpty, reads == 0 { return }
+            if open.isEmpty, startingWait.isEmpty, stoppingWhoami.isEmpty, busy.isEmpty, reads == 0 { return }
             for process in open { _ = await process.wait() }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
@@ -658,7 +733,7 @@ public final class RemoteRenewalController: ObservableObject {
         guard capability.renew else { return .hidden }
         let address = server.server
         let remote = server.remoteRenewal
-        let running = runs[address] != nil
+        let running = runs[address] != nil || startingWait.contains(address)
         let pending = remote.pending != nil
         let report = reports[address].flatMap { $0.credentialId == server.credentialId ? $0 : nil }
         var row = Row()

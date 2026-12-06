@@ -47,6 +47,8 @@
 #                     approved | denied | expired | unreachable
 #   FAKE_WHOAMI       how `whoami` ends: ok (default) | unreachable
 #   FAKE_WHOAMI_AFTER settle whoami-status.json on this whoami call (default 1)
+#   FAKE_WHOAMI_SLEEP seconds whoami sleeps first (touches whoami-started,
+#                     logs whoami-terminated on TERM, default none)
 #   FAKE_STATUS_GATE  filename in $dir: status snapshots status.json, touches
 #                     status-started, and waits until the gate file is removed
 #   FAKE_ENABLE       how `remote-renewal enable --no-wait --json` ends:
@@ -180,6 +182,14 @@ case "${1:-}" in
   whoami)
     n=$(cat "$dir/whoami-count" 2>/dev/null || echo 0)
     n=$((n + 1)); echo "$n" > "$dir/whoami-count"
+    if [ -n "${FAKE_WHOAMI_SLEEP:-}" ]; then
+      touch "$dir/whoami-started"
+      sleep "$FAKE_WHOAMI_SLEEP" &
+      pid=$!
+      trap 'kill "$pid" 2>/dev/null; echo "whoami-terminated" >> "$dir/calls.log"; exit 143' TERM
+      wait "$pid"
+      echo "whoami-finished" >> "$dir/calls.log"
+    fi
     if [ "${FAKE_WHOAMI:-ok}" = unreachable ]; then
       echo "$server cannot be reached" >&2
       exit 69

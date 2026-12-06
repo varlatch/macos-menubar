@@ -698,47 +698,73 @@ struct RemoteRenewalControllerTests {
     }
 
     @Test func disabledWithWaitingRequestStillShowsAndSettles() async {
+        // At start-up, a disabled server with `pending` set shows the Waiting
+        // row (toggle disabled, Ask on Phone hidden) and settles via bounded
+        // `whoami`, NEVER running `session renew --remote`.
         fake.set(["FAKE_RENEW": "hang"])
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.disabledPending)))
+        fake.setWhoamiStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.disabledCancelled)))
         let (store, remote) = await setUp()
+        remote.resumeBaseDelay = 0.05
+        remote.resumeMaxDelay = 0.1
         await store.refresh()
-        // A waiting request still shows and is picked up on start-up to settle.
-        #expect(remote.waiting == [a])
+        // Never runs `session renew --remote` on a disabled server.
+        #expect(remote.waiting.isEmpty && fake.sessionCalls.isEmpty)
         var row = remote.row(for: store.servers[0])
         #expect(row.toggle == .disabled)
         #expect(row.line == RemoteRenewalWords.waiting && row.link == page && row.cancel)
         #expect(row.ask == nil && !row.askShown)
+        // Bounded `whoami` resumes and settles the pending request into the
+        // disabled state, with zero `session renew` calls.
+        #expect(await eventually { store.servers.first?.remoteRenewal.pending == nil })
+        await remote.waitUntilIdle()
+        #expect(fake.sessionCalls.isEmpty)
+        #expect(fake.whoamiCalls == ["cli whoami --server \(a) --json"])
+        row = remote.row(for: store.servers[0])
+        #expect(row.toggle == .disabled && row.line == RemoteRenewalWords.disabled && !row.cancel && row.ask == nil && row.notice == nil)
         remote.stopAll()
+    }
+
+    @Test func disableStopsRunningWhoamiFirstAndKeepsFailureNotice() async {
+        // One CLI child per server: a slow background `whoami` running when
+        // Disable starts is terminated and awaited BEFORE `disable` runs, and
+        // a failing disable keeps its notice even if the credential changed
+        // during that same action (while a later fresh sign-in still drops it).
+        fake.set(["FAKE_RENEW": "unreachable", "FAKE_WHOAMI_SLEEP": "30", "FAKE_DISABLE": "not-accepted"])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.pending)))
+        let (store, remote) = await setUp()
+        remote.resumeBaseDelay = 0.05
+        remote.resumeMaxDelay = 0.1
+        await store.refresh()
         await remote.waitUntilIdle()
 
-        // If the start-up wait hits 69 (unreachable) on a disabled server
-        // (where Ask on Phone is hidden), bounded `whoami` still resumes and
-        // settles the pending request into the disabled state.
-        let cli = FakeCLI()
-        cli.set(["FAKE_RENEW": "unreachable"])
-        cli.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.disabledPending)))
-        cli.setWhoamiStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.disabledCancelled)))
-        let store2 = SessionStore(preferences: Preferences(cliPath: FakeCLI.path), baseEnvironment: cli.environment,
-                                  home: cli.dir.path)
-        let remote2 = RemoteRenewalController { store2.resolveCLI() }
-        remote2.pageReadDelay = 0.05
-        remote2.resumeBaseDelay = 0.05
-        remote2.resumeMaxDelay = 0.1
-        remote2.refreshStatus = { await store2.refresh() }
-        store2.onStatusRead = { remote2.statusRead($0, readStartedAt: $1) }
-        await remote2.checkCapability(version: Version(0, 58, 0))
-        await store2.refresh()
-        await remote2.waitUntilIdle()
-        row = remote2.row(for: store2.servers[0])
-        #expect(row.toggle == .disabled && row.line == RemoteRenewalWords.waiting && row.cancel && row.ask == nil)
-        #expect(await eventually { store2.servers.first?.remoteRenewal.pending == nil })
-        await remote2.waitUntilIdle()
-        let renews = cli.sessionCalls.filter { $0.contains(" renew ") && !$0.contains("--cancel") }
-        #expect(renews.count == 1)
-        #expect(cli.whoamiCalls == ["cli whoami --server \(a) --json"])
-        row = remote2.row(for: store2.servers[0])
-        #expect(row.toggle == .disabled && row.line == RemoteRenewalWords.disabled && !row.cancel && row.ask == nil && row.notice == nil)
-        remote2.stopAll()
+        // Wait until the slow background `whoami` child is actively running.
+        let whoamiStarted = fake.dir.appendingPathComponent("whoami-started")
+        #expect(await eventually { FileManager.default.fileExists(atPath: whoamiStarted.path) })
+        #expect(remote.hasRunningWhoami(for: a))
+
+        // Even if the credential on disk changes during the failing disable,
+        // the failure notice is kept (not pruned by disable's own refresh).
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, credentialId: "crd_2", remote: Remote.enrolled)))
+        await remote.disable(a)
+
+        let calls = fake.calls
+        let whoamiIdx = calls.firstIndex(of: "cli whoami --server \(a) --json")
+        let termIdx = calls.firstIndex(of: "whoami-terminated")
+        let disableIdx = calls.firstIndex(of: "cli session remote-renewal disable --server \(a)")
+        #expect(whoamiIdx != nil && termIdx != nil && disableIdx != nil)
+        if let whoamiIdx, let termIdx, let disableIdx {
+            #expect(whoamiIdx < termIdx && termIdx < disableIdx)
+        }
+        #expect(!calls.contains("whoami-finished"))
+        #expect(remote.notices[a] == "The stored session was not accepted: sign in again")
+        #expect(remote.row(for: store.servers[0]).notice == "The stored session was not accepted: sign in again")
+
+        // A later fresh sign-in still drops the old failure notice.
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a, credentialId: "crd_3")))
+        await store.refresh()
+        #expect(remote.notices[a] == nil && remote.row(for: store.servers[0]).notice == nil)
+        remote.stopAll()
     }
 
     @Test func enableConfirmOnPhone() async {

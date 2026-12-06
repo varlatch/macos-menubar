@@ -43,9 +43,10 @@ public final class SessionStore: ObservableObject {
     /// Called with each move into *expiring* or *expired*, whatever the
     /// notification setting says; the app decides whether to show them.
     public var onExpiryEvents: (([ExpiryEvent]) -> Void)?
-    /// Called after each successful read, with the servers shown: remote
-    /// renewal decides from it what to start.
-    public var onStatusRead: (([ServerStatus]) -> Void)?
+    /// Called after each successful read, with the servers shown and when
+    /// that read started (`DispatchTime.now().uptimeNanoseconds`): remote
+    /// renewal decides from it what to start or prune.
+    public var onStatusRead: (([ServerStatus], UInt64) -> Void)?
 
     public let statusTimeout: TimeInterval = 15
     public let verifyTimeout: TimeInterval = 60
@@ -58,6 +59,8 @@ public final class SessionStore: ObservableObject {
     private var timer: Timer?
     private var reading = false
     private var readQueued = false
+    private var currentWaiters: [CheckedContinuation<Void, Never>] = []
+    private var nextWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// - Parameter stateDirectory: where to keep the servers seen before;
     ///   nil keeps them in memory only.
@@ -139,14 +142,26 @@ public final class SessionStore: ObservableObject {
     public func refresh() async {
         if reading {
             readQueued = true
+            await withCheckedContinuation { nextWaiters.append($0) }
             return
         }
         reading = true
         repeat {
             readQueued = false
+            let batch = currentWaiters
+            currentWaiters = []
             await readStatus()
+            for waiter in batch { waiter.resume() }
+            if readQueued {
+                currentWaiters = nextWaiters
+                nextWaiters = []
+            }
         } while readQueued
         reading = false
+        let remaining = currentWaiters + nextWaiters
+        currentWaiters = []
+        nextWaiters = []
+        for waiter in remaining { waiter.resume() }
     }
 
     private func readStatus() async {
@@ -155,6 +170,7 @@ public final class SessionStore: ObservableObject {
             lastRead = Date()
             return
         }
+        let startedAt = DispatchTime.now().uptimeNanoseconds
         let result = await CLIProcess.run(cli.path, ["status", "--json"], environment: cli.environment, timeout: statusTimeout)
         lastRead = Date()
         guard result.succeeded else {
@@ -167,10 +183,10 @@ public final class SessionStore: ObservableObject {
             cliState = .unavailable("unreadable status output")
             return
         }
-        apply(document)
+        apply(document, readStartedAt: startedAt)
     }
 
-    private func apply(_ document: StatusDocument) {
+    private func apply(_ document: StatusDocument, readStartedAt: UInt64) {
         allServers = document.servers
         cliState = .ready
         if !document.servers.isEmpty { remember(document.servers.map(\.server)) }
@@ -179,7 +195,7 @@ public final class SessionStore: ObservableObject {
             document.servers.contains { $0.server == entry.key && $0.credentialId == entry.value.credentialId }
         }
         emitExpiryEvents()
-        onStatusRead?(servers)
+        onStatusRead?(servers, readStartedAt)
     }
 
     // MARK: Servers seen before
@@ -210,6 +226,7 @@ public final class SessionStore: ObservableObject {
         guard let cli = resolveCLI() else { return }
         verifying = true
         verifyError = nil
+        let startedAt = DispatchTime.now().uptimeNanoseconds
         let result = await CLIProcess.run(cli.path, ["status", "--probe", "--json"], environment: cli.environment,
                                           timeout: verifyTimeout)
         verifying = false
@@ -227,7 +244,7 @@ public final class SessionStore: ObservableObject {
         probes = Dictionary(document.servers.compactMap { s in
             s.probe.map { (s.server, ProbeResult(probe: $0, credentialId: s.credentialId)) }
         }, uniquingKeysWith: { a, _ in a })
-        apply(document)
+        apply(document, readStartedAt: startedAt)
     }
 
     public func probe(for server: ServerStatus) -> ServerStatus.Probe? {

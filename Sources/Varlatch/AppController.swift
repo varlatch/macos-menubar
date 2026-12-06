@@ -75,7 +75,13 @@ final class AppController: ObservableObject {
             self.notifier.post(outcome, device: self.deviceSignIn)
         }
         remote.refreshStatus = { [weak self] in await self?.store.refresh() }
-        store.onStatusRead = { [weak self] servers in self?.remote.statusRead(servers) }
+        remote.isExternalActionActive = { [weak self] server in
+            guard let self else { return false }
+            return self.signIn.state.server == server || self.loggingOut.contains(server)
+        }
+        store.onStatusRead = { [weak self] servers, startedAt in
+            self?.remote.statusRead(servers, readStartedAt: startedAt)
+        }
         browser.onNotice = { [weak self] message, isError in
             self?.notifier.postBrowser(message, isError: isError)
         }
@@ -180,8 +186,20 @@ final class AppController: ObservableObject {
     // MARK: Actions
 
     /// Signs in to `server` in the browser (renewing is the same). While a
-    /// sign-in waits, opens its link again instead.
+    /// sign-in waits, opens its link again instead. Stops any running
+    /// background `whoami` for that server first (one CLI child per server).
     func signIn(to server: String) {
+        if signIn.state != .idle || !remote.hasRunningWhoami(for: server) {
+            startBrowserSignIn(server)
+            return
+        }
+        Task {
+            await remote.stopRunningWhoami(for: server)
+            startBrowserSignIn(server)
+        }
+    }
+
+    private func startBrowserSignIn(_ server: String) {
         if let link = signIn.signIn(server: server, ttlArguments: store.preferences.ttlArguments),
            case .browser(let pending, _) = signIn.state {
             // In the browser chosen for the server that sign-in is for.
@@ -206,7 +224,10 @@ final class AppController: ObservableObject {
     /// still waiting.
     func signInFromAnotherDevice(to server: String) {
         guard deviceSignIn else { return }
-        Task { await signIn.signInFromAnotherDevice(server: server, ttlArguments: store.preferences.ttlArguments) }
+        Task {
+            await remote.stopRunningWhoami(for: server)
+            await signIn.signInFromAnotherDevice(server: server, ttlArguments: store.preferences.ttlArguments)
+        }
     }
 
     func cancelSignIn() {
@@ -217,6 +238,7 @@ final class AppController: ObservableObject {
         guard !loggingOut.contains(server) else { return }
         loggingOut.insert(server)
         Task {
+            await remote.stopRunningWhoami(for: server)
             let result = await store.logout(server: server)
             loggingOut.remove(server)
             notifier.postLogout(server: server, message: result.message, succeeded: result.succeeded)

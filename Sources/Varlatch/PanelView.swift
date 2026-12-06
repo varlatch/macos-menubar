@@ -454,10 +454,10 @@ struct SessionRow: View {
         }
         if let toggle = renewal.toggle {
             Toggle("Remote Renewal", isOn: Binding(
-                get: { toggle != .off },
+                get: { toggle == .on || toggle == .confirming },
                 set: { controller.setRemoteRenewal($0, for: server.server) }
             ))
-            .disabled(renewal.working)
+            .disabled(renewal.working || toggle == .disabled)
         }
         if renewal.ask != nil || renewal.toggle != nil {
             Divider()

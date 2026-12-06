@@ -25,10 +25,29 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
             url = try? c.decodeIfPresent(String.self, forKey: .url)
         }
 
+        /// Stable identity for this waiting request: the request id from its
+        /// `/me/renewals/<id>` page URL when present, else the URL or timestamps.
+        public var requestKey: String {
+            if let url = RemoteRenewalWords.nonEmpty(url) {
+                if let id = RemoteRenewalStatus.Pending.requestId(from: url) { return id }
+                return url
+            }
+            return "\(requestedAt?.timeIntervalSince1970 ?? 0)|\(expiresAt?.timeIntervalSince1970 ?? 0)"
+        }
+
+        static func requestId(from url: String) -> String? {
+            guard let range = url.range(of: "/me/renewals/"), range.upperBound < url.endIndex else { return nil }
+            let tail = String(url[range.upperBound...])
+            return tail.isEmpty ? nil : tail
+        }
+
         enum CodingKeys: String, CodingKey { case requestedAt, expiresAt, url }
     }
 
     public var enrolled: Bool
+    /// Remote renewal was turned off for this session; signing in again is
+    /// required before it can be turned on again.
+    public var disabled: Bool
     public var pending: Pending?
     /// How the last request for the stored credential ended, such as
     /// `denied`; nil when none was made for it.
@@ -41,9 +60,10 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
 
     public static let none = RemoteRenewalStatus()
 
-    public init(enrolled: Bool = false, pending: Pending? = nil, lastOutcome: String? = nil,
+    public init(enrolled: Bool = false, disabled: Bool = false, pending: Pending? = nil, lastOutcome: String? = nil,
                 retryAfter: Date? = nil, chainEndPending: Bool = false) {
         self.enrolled = enrolled
+        self.disabled = disabled
         self.pending = pending
         self.lastOutcome = lastOutcome
         self.retryAfter = retryAfter
@@ -53,13 +73,14 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enrolled = (try? c.decodeIfPresent(Bool.self, forKey: .enrolled)) ?? false
+        disabled = (try? c.decodeIfPresent(Bool.self, forKey: .disabled)) ?? false
         pending = try? c.decodeIfPresent(Pending.self, forKey: .pending)
-        lastOutcome = try? c.decodeIfPresent(String.self, forKey: .lastOutcome)
+        lastOutcome = RemoteRenewalWords.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .lastOutcome))
         retryAfter = ServerStatus.date(try? c.decodeIfPresent(String.self, forKey: .retryAfter))
         chainEndPending = (try? c.decodeIfPresent(Bool.self, forKey: .chainEndPending)) ?? false
     }
 
-    enum CodingKeys: String, CodingKey { case enrolled, pending, lastOutcome, retryAfter, chainEndPending }
+    enum CodingKeys: String, CodingKey { case enrolled, disabled, pending, lastOutcome, retryAfter, chainEndPending }
 }
 
 public extension ServerStatus {
@@ -102,6 +123,8 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     public var outcome: String?
     public var rule: String?
     public var retryAfter: Date?
+    /// The request's id, when the CLI named one.
+    public var requestId: String?
     /// The request's page, when the CLI named one.
     public var url: String?
     public var exitCode: Int32
@@ -110,11 +133,12 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     /// The stored credential the request was for: the report goes with it.
     public var credentialId: String?
 
-    public init(outcome: String? = nil, rule: String? = nil, retryAfter: Date? = nil, url: String? = nil,
-                exitCode: Int32, detail: String? = nil, credentialId: String? = nil) {
+    public init(outcome: String? = nil, rule: String? = nil, retryAfter: Date? = nil, requestId: String? = nil,
+                url: String? = nil, exitCode: Int32, detail: String? = nil, credentialId: String? = nil) {
         self.outcome = outcome
         self.rule = rule
         self.retryAfter = retryAfter
+        self.requestId = requestId
         self.url = url
         self.exitCode = exitCode
         self.detail = detail
@@ -125,6 +149,7 @@ public struct RemoteRenewalReport: Equatable, Sendable {
         var outcome: String?
         var rule: String?
         var retryAfter: String?
+        var requestId: String?
         var url: String?
         var message: String?
     }
@@ -133,11 +158,23 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     /// document; the app keeps only the fields it shows.
     public static func from(_ result: CLIResult, credentialId: String?) -> RemoteRenewalReport {
         let document = try? JSONDecoder().decode(Document.self, from: Data(result.stdout.utf8))
-        return RemoteRenewalReport(outcome: document?.outcome, rule: document?.rule,
-                                   retryAfter: ServerStatus.date(document?.retryAfter), url: document?.url,
+        return RemoteRenewalReport(outcome: RemoteRenewalWords.nonEmpty(document?.outcome),
+                                   rule: RemoteRenewalWords.nonEmpty(document?.rule),
+                                   retryAfter: ServerStatus.date(document?.retryAfter),
+                                   requestId: RemoteRenewalWords.nonEmpty(document?.requestId),
+                                   url: RemoteRenewalWords.nonEmpty(document?.url),
                                    exitCode: result.exitCode,
-                                   detail: RemoteRenewalWords.summary(result) ?? document?.message,
+                                   detail: RemoteRenewalWords.summary(result) ?? RemoteRenewalWords.nonEmpty(document?.message),
                                    credentialId: credentialId)
+    }
+
+    /// Request identity matching `RemoteRenewalStatus.Pending.requestKey`.
+    public var requestKey: String? {
+        if let id = RemoteRenewalWords.nonEmpty(requestId) { return id }
+        if let url = RemoteRenewalWords.nonEmpty(url) {
+            return RemoteRenewalStatus.Pending.requestId(from: url) ?? url
+        }
+        return nil
     }
 
     /// The outcome in plain words.
@@ -146,7 +183,21 @@ public struct RemoteRenewalReport: Equatable, Sendable {
     }
 
     /// Renewed: nothing to show once the new session is read.
-    public var approved: Bool { outcome == "approved" || outcome == nil && exitCode == 0 }
+    public var approved: Bool {
+        let normalized = RemoteRenewalWords.nonEmpty(outcome)
+        return normalized == "approved" || (normalized == nil && exitCode == 0)
+    }
+
+    /// `--cancel` with no request waiting: nothing to do, never an error.
+    public var isNone: Bool { RemoteRenewalWords.nonEmpty(outcome) == "none" }
+
+    /// The run ended without settling the request (server unreachable or
+    /// `--wait` timed out while still pending).
+    public var isTransient: Bool {
+        let normalized = RemoteRenewalWords.nonEmpty(outcome)
+        if normalized == "pending" || normalized == "unreachable" { return true }
+        return normalized == nil && (exitCode == RemoteRenewalExit.stillPending || exitCode == RemoteRenewalExit.unreachable)
+    }
 }
 
 /// How a `session remote-renewal enable --json` run ended.
@@ -183,10 +234,11 @@ public struct EnrollmentReport: Equatable, Sendable {
 
     public static func from(_ result: CLIResult) -> EnrollmentReport {
         let document = try? JSONDecoder().decode(Document.self, from: Data(result.stdout.utf8))
-        return EnrollmentReport(status: document?.status, url: document?.url,
-                                expiresAt: ServerStatus.date(document?.expiresAt), rule: document?.rule,
-                                message: document?.message, exitCode: result.exitCode,
-                                detail: RemoteRenewalWords.summary(result) ?? document?.message)
+        return EnrollmentReport(status: RemoteRenewalWords.nonEmpty(document?.status), url: document?.url,
+                                expiresAt: ServerStatus.date(document?.expiresAt),
+                                rule: RemoteRenewalWords.nonEmpty(document?.rule),
+                                message: RemoteRenewalWords.nonEmpty(document?.message), exitCode: result.exitCode,
+                                detail: RemoteRenewalWords.summary(result) ?? RemoteRenewalWords.nonEmpty(document?.message))
     }
 
     /// Waiting for the person to confirm on the page.
@@ -211,19 +263,23 @@ public enum RemoteRenewalWords {
     public static let waiting = "Waiting for approval on another device"
     public static let confirming = "Confirm remote renewal on your phone"
     public static let chainEndPending = "Finishing sign-out when the server is reachable"
+    public static let disabled = "Turned off for this session. Sign in again to turn it on."
     static let agentSafeRun = "Not available inside an agent-safe run"
     static let tooOld = "This server is too old for remote renewal"
 
     /// A request's outcome, from the CLI's JSON and exit status.
     public static func outcome(_ outcome: String?, rule: String?, exitCode: Int32, detail: String?) -> String {
-        switch outcome {
+        let effective = nonEmpty(outcome)
+        let effectiveRule = nonEmpty(rule)
+        if effectiveRule == "disabled", effective != "approved" { return disabled }
+        switch effective {
         case "approved": return "Renewed from another device"
         case "pending": return "Still waiting for approval"
         case "denied": return "Denied on another device"
         case "expired": return "Expired before anyone approved it"
         case "cancelled": return "Request cancelled"
         case "capped": return "Renewal limit reached: sign in again"
-        case "refused": return "Refused by the server" + (refusalRule(rule).map { ": " + $0 } ?? "")
+        case "refused": return "Refused by the server" + (refusalRule(effectiveRule).map { ": " + $0 } ?? "")
         case "chain-ended", "sign-in-again", "lapsed", "replaced": return "Chain ended: sign in again"
         case "not-enrolled": return "Remote renewal is off for this session"
         case "enrollment-unconfirmed": return "Remote renewal is not confirmed yet"
@@ -232,8 +288,10 @@ public enum RemoteRenewalWords {
         case "unreachable": return "Server unreachable: the request is kept"
         case "bad-proof": return "The server did not accept this Mac's proof: check the clock"
         case "none": return "No request was waiting"
-        case "": return "Another varlatch command is handling the request"
         default: break
+        }
+        if exitCode == RemoteRenewalExit.stillPending, detail?.lowercased().contains("another varlatch") == true {
+            return "Another varlatch command is handling the request"
         }
         switch exitCode {
         case RemoteRenewalExit.ok: return "Renewed from another device"
@@ -255,7 +313,7 @@ public enum RemoteRenewalWords {
         case "daily-quota": return "too many requests today"
         case "chain-cap": return "renewal limit reached, sign in again"
         case "blocked": return "blocked by an admin"
-        case "disabled", "not-enrolled": return "remote renewal is off for this session"
+        case "not-enrolled": return "remote renewal is off for this session"
         case "pending": return "a request is already waiting"
         case "already-renewed": return "this session was already renewed"
         case "sign-in-again", "superseded", "not-activated", "not-renewable": return "sign in again"
@@ -266,7 +324,9 @@ public enum RemoteRenewalWords {
 
     /// Why `remote-renewal enable` did not turn it on.
     static func enrollment(_ report: EnrollmentReport) -> String {
-        switch report.status {
+        if nonEmpty(report.rule) == "disabled" { return disabled }
+        switch nonEmpty(report.status) {
+        case "disabled": return disabled
         case "not-signed-in": return "Not signed in to this server"
         case "token-entry": return "This session came from a token: sign in at this Mac to use remote renewal"
         case "oidc-entry": return "This session came from an OIDC sign-in: sign in at this Mac to use remote renewal"
@@ -281,7 +341,7 @@ public enum RemoteRenewalWords {
         case "unreachable": return "Server unreachable: try again"
         case "bad-proof": return "The server did not accept this Mac's proof: check the clock"
         case "refused":
-            switch report.rule {
+            switch nonEmpty(report.rule) {
             case "blocked": return "Remote renewal is blocked by an admin on this server"
             case "not-renewable": return "This session cannot use remote renewal"
             case "sign-in-again": return "This session is no longer valid: sign in again"
@@ -348,8 +408,15 @@ public enum RemoteRenewalWords {
 
     static func failure(exitCode: Int32, detail: String?) -> String {
         if detail == agentSafeRun { return agentSafeRun }
-        if let detail { return "Failed: " + detail }
+        if let detail = nonEmpty(detail) { return "Failed: " + detail }
         return "Failed: the CLI exited with status \(exitCode)"
+    }
+
+    static func nonEmpty(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     static func mentionsTooOld(_ text: String) -> Bool {

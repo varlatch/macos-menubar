@@ -446,18 +446,19 @@ public enum Avatar: Equatable, Sendable {
 
 /// The avatar load check (ADR-0073 Amendment 2): just before loading, the
 /// path is checked again with `lstat`: its file name is exactly
-/// `Google Profile Picture.png`, and it is a regular file (not a symlink)
-/// of at most 1 MiB. The bytes are read into memory only; neither they nor
+/// `Google Profile Picture.png` or Edge's `Edge Profile Picture.png`, and
+/// it is a regular file (not a symlink) of at most 1 MiB. The bytes are read into memory only; neither they nor
 /// the path go to a log, a temporary file or a disk cache, including in an
 /// error.
 public enum AvatarFile {
     public static let name = "Google Profile Picture.png"
+    private static let names: Set<String> = [name, "Edge Profile Picture.png"]
     public static let maxBytes = 1 << 20
 
     /// A path worth keeping from `list --json`: absolute, ending in the
     /// picture's name, without control characters.
     public static func plausiblePath(_ path: String) -> String? {
-        guard path.hasPrefix("/"), (path as NSString).lastPathComponent == name, path.utf8.count <= 4096,
+        guard path.hasPrefix("/"), names.contains((path as NSString).lastPathComponent), path.utf8.count <= 4096,
               !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return nil }
         return path
     }

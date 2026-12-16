@@ -57,6 +57,8 @@ public final class SessionStore: ObservableObject {
     private let isExecutable: (String) -> Bool
     private var tracker = ExpiryTracker()
     private var timer: Timer?
+    private var nextRead = 0
+    private var appliedRead = 0
     private var reading = false
     private var readQueued = false
     private var currentWaiters: [CheckedContinuation<Void, Never>] = []
@@ -164,14 +166,30 @@ public final class SessionStore: ObservableObject {
         for waiter in remaining { waiter.resume() }
     }
 
+    // Verify and the offline poll can finish in either order. Only a
+    // newer snapshot can replace the sessions and update server memory.
+    private func beginRead() -> Int {
+        nextRead += 1
+        return nextRead
+    }
+
+    private func claimRead(_ sequence: Int) -> Bool {
+        guard sequence > appliedRead else { return false }
+        appliedRead = sequence
+        return true
+    }
+
     private func readStatus() async {
+        let sequence = beginRead()
         guard let cli = resolveCLI() else {
+            appliedRead = sequence
             allServers = []
             lastRead = Date()
             return
         }
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let result = await CLIProcess.run(cli.path, ["status", "--json"], environment: cli.environment, timeout: statusTimeout)
+        guard claimRead(sequence) else { return }
         lastRead = Date()
         guard result.succeeded else {
             allServers = []
@@ -207,12 +225,32 @@ public final class SessionStore: ObservableObject {
             ?? memory.preferred(showLocalhost: preferences.showLocalhost)
     }
 
+    /// Address-only rows never participate in expiry, probes or renewal.
+    public var loggedOutServers: [String] {
+        guard cliState == .ready else { return [] }
+        let stored = Set(allServers.map(\.server))
+        return memory.servers.filter {
+            !stored.contains($0) && (preferences.showLocalhost || !Sessions.isLocalhost($0))
+        }
+    }
+
+    public func forget(_ server: String) {
+        guard loggedOutServers.contains(server) else { return }
+        var next = memory
+        next.forget(server)
+        saveMemory(next)
+    }
+
     public func remember(_ seen: [String]) {
         var next = memory
         next.remember(seen)
+        saveMemory(next)
+    }
+
+    private func saveMemory(_ next: ServerMemory) {
         guard next != memory else { return }
+        if let memoryURL { next.save(to: memoryURL) }
         memory = next
-        if let memoryURL { memory.save(to: memoryURL) }
     }
 
     // MARK: Actions
@@ -226,6 +264,7 @@ public final class SessionStore: ObservableObject {
         guard let cli = resolveCLI() else { return }
         verifying = true
         verifyError = nil
+        let sequence = beginRead()
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let result = await CLIProcess.run(cli.path, ["status", "--probe", "--json"], environment: cli.environment,
                                           timeout: verifyTimeout)
@@ -239,6 +278,7 @@ public final class SessionStore: ObservableObject {
             verifyError = "Verify failed: unreadable output from the CLI."
             return
         }
+        guard claimRead(sequence) else { return }
         // The probe may have filled in missing expiry details, so the
         // document replaces the last read.
         probes = Dictionary(document.servers.compactMap { s in

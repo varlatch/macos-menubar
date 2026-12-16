@@ -10,7 +10,7 @@ struct PanelView: View {
     @EnvironmentObject private var signIn: SignInController
     @EnvironmentObject private var controller: AppController
     @EnvironmentObject private var browser: BrowserController
-    /// The address form is open: "Add Server" or "Other Server".
+    /// The address form is open after choosing Add Server.
     @State private var connecting = false
     /// The browser picker shown: under a server's row, or the default's
     /// under the header.
@@ -131,25 +131,16 @@ struct PanelView: View {
             MessageView(symbol: "exclamationmark.triangle", title: "The varlatch CLI did not answer",
                         detail: detail, isError: true)
         case .ready:
-            if !store.servers.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(store.servers) { server in
-                        SessionRow(server: server, probe: store.probe(for: server), now: now, picker: $picker)
-                        if browser.capable, picker == .server(server.server) {
-                            BrowserPickerView(target: .server(server.server), servers: store.servers.map(\.server)) {
-                                picker = nil
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 6)
-                        }
-                    }
+            if store.knownServer != nil {
+                ViewThatFits(in: .vertical) {
+                    serverRows(now: now).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { serverRows(now: now) }
                 }
-            } else if store.knownServer != nil, !connectShown {
-                signedOut
+                .frame(maxHeight: 420)
             }
             if connectShown {
-                ConnectView(cancellable: !store.servers.isEmpty || store.knownServer != nil) { connecting = false }
-            } else if !store.servers.isEmpty, signIn.isIdle {
+                ConnectView(cancellable: store.knownServer != nil) { connecting = false }
+            } else if store.knownServer != nil, signIn.isIdle {
                 HStack {
                     Spacer()
                     Button {
@@ -169,27 +160,48 @@ struct PanelView: View {
 
     /// The address form: no server known yet, or one more asked for.
     private var connectShown: Bool {
-        store.cliState == .ready && signIn.isIdle && (connecting || (store.servers.isEmpty && store.knownServer == nil))
+        store.cliState == .ready && signIn.isIdle && (connecting || store.knownServer == nil)
+    }
+
+    private func serverRows(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(store.servers) { server in
+                SessionRow(server: server, probe: store.probe(for: server), now: now, picker: $picker)
+                if browser.capable, picker == .server(server.server) {
+                    BrowserPickerView(target: .server(server.server), servers: store.servers.map(\.server)) {
+                        picker = nil
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                }
+            }
+            ForEach(store.loggedOutServers, id: \.self) { address in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(Sessions.host(of: address)) · Logged out")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(address)
+                    HStack { loggedOutActions(address) }
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+                .contextMenu { loggedOutActions(address) }
+            }
+        }
     }
 
     @ViewBuilder
-    private var signedOut: some View {
-        if let known = store.knownServer {
-            MessageView(symbol: "person.crop.circle.badge.questionmark",
-                        title: "Not logged in to \(Sessions.host(of: known))") {
-                if signIn.state == .idle {
-                    HStack {
-                        Button("Log In") { controller.signIn(to: known) }
-                            .keyboardShortcut(.defaultAction)
-                        if controller.deviceSignIn {
-                            Button("Other Device") { controller.signInFromAnotherDevice(to: known) }
-                                .help("Approve with a passkey on another device, such as a phone")
-                        }
-                        Button("Other Server") { connecting = true }
-                    }
-                    .controlSize(.small)
-                }
+    private func loggedOutActions(_ address: String) -> some View {
+        if signIn.isIdle {
+            Button("Log In") { controller.signIn(to: address) }
+            if controller.deviceSignIn {
+                Button("Other Device") { controller.signInFromAnotherDevice(to: address) }
             }
+            Button("Forget") { store.forget(address) }
         }
     }
 

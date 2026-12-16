@@ -150,6 +150,39 @@ struct StoreActionTests {
         #expect(store.probe(for: store.servers[0]) == nil)
     }
 
+    @Test func lateVerifyCannotRestoreAForgottenServer() async throws {
+        let address = "https://a.example.com"
+        let store = store()
+        fake.setStatus(FakeCLI.status(FakeCLI.server(address)))
+        await store.refresh()
+        var events: [ExpiryEvent] = []
+        store.onExpiryEvents = { events += $0 }
+
+        let gate = fake.dir.appendingPathComponent("gate")
+        let started = fake.dir.appendingPathComponent("status-started")
+        try "".write(to: gate, atomically: true, encoding: .utf8)
+        fake.set(["FAKE_PROBE_GATE": "gate"])
+        fake.setProbe(FakeCLI.status(FakeCLI.server(address, expiresIn: -1, expired: true)))
+        let verify = Task { await store.verify() }
+        for _ in 0..<250 {
+            if FileManager.default.fileExists(atPath: started.path) { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try #require(FileManager.default.fileExists(atPath: started.path))
+
+        fake.setStatus(FakeCLI.status())
+        await store.refresh()
+        #expect(store.loggedOutServers == [address])
+        store.forget(address)
+        try FileManager.default.removeItem(at: gate)
+        await verify.value
+
+        #expect(!store.verifying && store.verifyError == nil)
+        #expect(store.servers.isEmpty)
+        #expect(self.store().memory.servers.isEmpty)
+        #expect(events.isEmpty)
+    }
+
     @Test func verifyFailure() async {
         fake.setProbe("not json")
         let store = store()

@@ -55,6 +55,7 @@
 #                     logs whoami-terminated on TERM, default none)
 #   FAKE_STATUS_GATE  filename in $dir: status snapshots status.json, touches
 #                     status-started, and waits until the gate file is removed
+#   FAKE_PROBE_GATE   the same for status --probe and probe.json
 #   FAKE_ENABLE       how `remote-renewal enable --no-wait --json` ends:
 #                     pending (default) | confirmed | already-enrolled |
 #                     a refusal reason (token-entry, oidc-entry,
@@ -166,22 +167,24 @@ case "${1:-}" in
       echo "Usage: varlatch <command> [options]" >&2
       exit 64
     fi
-    if [ -n "${FAKE_STATUS_GATE:-}" ] && [ "${2:-}" != "--probe" ]; then
-      out=$(cat "$dir/status.json" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}')
+    gate=${FAKE_STATUS_GATE:-}
+    snapshot=status.json
+    if [ "${2:-}" = "--probe" ]; then
+      gate=${FAKE_PROBE_GATE:-}
+      [ ! -f "$dir/probe.json" ] || snapshot=probe.json
+    fi
+    if [ -n "$gate" ]; then
+      out=$(cat "$dir/$snapshot" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}')
       touch "$dir/status-started"
       i=0
-      while [ -f "$dir/$FAKE_STATUS_GATE" ] && [ "$i" -lt 500 ]; do
+      while [ -f "$dir/$gate" ] && [ "$i" -lt 500 ]; do
         sleep 0.02
         i=$((i + 1))
       done
       printf '%s\n' "$out"
       exit 0
     fi
-    if [ "${2:-}" = "--probe" ] && [ -f "$dir/probe.json" ]; then
-      cat "$dir/probe.json"
-    else
-      cat "$dir/status.json" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}'
-    fi
+    cat "$dir/$snapshot" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}'
     exit 0 ;;
   whoami)
     n=$(cat "$dir/whoami-count" 2>/dev/null || echo 0)

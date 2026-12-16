@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-16)
 
 - Logged-out servers stay in the panel across restarts. Log in again
   or forget an address. The app now keeps more than ten addresses.

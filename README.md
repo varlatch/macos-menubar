@@ -43,12 +43,17 @@ A click opens a panel with one row per server and a live countdown
 old for `varlatch status`, or its error. Hovering the icon shows the same
 in a tooltip.
 
-Each row has **Renew** (or **Log In** once expired) and a menu with **Open
+Each session has **Renew** (or **Log In** once expired) and a menu with **Open
 Dashboard**, **Copy Address**, and **Log Out**. Above them, **Verify**
 checks every stored credential with its server (`varlatch status --probe`)
 and puts the result on its row, and **Dashboard** opens your server in the
-browser. After a full logout, **Log In** still targets the last server you
-used.
+browser.
+
+After logout, including from the terminal, the panel keeps a dimmed row
+for each server it has seen. Choose **Log In**, **Other Device** when
+supported, or **Forget** to remove the address. Right-clicking the row
+offers the same actions. These rows survive restarts, follow the localhost
+setting and do not affect the icon or trigger expiry alerts.
 
 Signing in needs no terminal window. The CLI opens your browser for the
 passkey prompt, and while it waits the panel shows "Signing in to …" with
@@ -71,7 +76,7 @@ native program and needs no Node.js.
 With the CLI but no server known yet, the panel asks for the server's
 address (`varlatch.example.com`; `https://` is added when no scheme is
 given), and **Connect** starts the browser sign-in. **Add Server** below
-the sessions, or **Other Server** when logged out, opens the same form.
+the server list opens the same form, even when logged out.
 
 ## Open links in a browser profile
 

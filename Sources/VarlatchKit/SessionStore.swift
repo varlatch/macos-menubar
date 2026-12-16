@@ -207,12 +207,32 @@ public final class SessionStore: ObservableObject {
             ?? memory.preferred(showLocalhost: preferences.showLocalhost)
     }
 
+    /// Address-only rows never participate in expiry, probes or renewal.
+    public var loggedOutServers: [String] {
+        guard cliState == .ready else { return [] }
+        let stored = Set(allServers.map(\.server))
+        return memory.servers.filter {
+            !stored.contains($0) && (preferences.showLocalhost || !Sessions.isLocalhost($0))
+        }
+    }
+
+    public func forget(_ server: String) {
+        guard loggedOutServers.contains(server) else { return }
+        var next = memory
+        next.forget(server)
+        saveMemory(next)
+    }
+
     public func remember(_ seen: [String]) {
         var next = memory
         next.remember(seen)
+        saveMemory(next)
+    }
+
+    private func saveMemory(_ next: ServerMemory) {
         guard next != memory else { return }
+        if let memoryURL { next.save(to: memoryURL) }
         memory = next
-        if let memoryURL { memory.save(to: memoryURL) }
     }
 
     // MARK: Actions

@@ -64,7 +64,7 @@ struct ConnectView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(store.servers.isEmpty ? "Connect to your Varlatch server" : "Connect another server")
+            Text(store.knownServer == nil ? "Connect to your Varlatch server" : "Connect another server")
                 .font(.system(size: 13, weight: .medium))
             HStack(spacing: 6) {
                 TextField("varlatch.example.com", text: $address)

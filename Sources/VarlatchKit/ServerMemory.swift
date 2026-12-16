@@ -1,21 +1,17 @@
 import Foundation
 
-/// The servers seen before, newest first, so "Log in" still has a target
-/// after a full logout. Kept in `servers.json` in the app's Application
-/// Support directory.
+/// Addresses stay in servers.json until explicitly forgotten.
 public struct ServerMemory: Equatable, Sendable {
     public private(set) var servers: [String]
-    public static let limit = 10
 
     public init(servers: [String] = []) {
-        self.servers = Array(servers.prefix(Self.limit))
+        var unique = Set<String>()
+        self.servers = servers.filter { !$0.isEmpty && unique.insert($0).inserted }
     }
 
     /// `seen` first, then the others still remembered.
     public mutating func remember(_ seen: [String]) {
-        var list: [String] = []
-        for server in seen + servers where !list.contains(server) { list.append(server) }
-        servers = Array(list.prefix(Self.limit))
+        self = ServerMemory(servers: seen + servers)
     }
 
     public mutating func forget(_ server: String) {

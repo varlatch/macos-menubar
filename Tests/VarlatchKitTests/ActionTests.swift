@@ -171,6 +171,38 @@ struct StoreActionTests {
         #expect(failed.message == "Log out of a.example.com failed: varlatch: No stored credential for https://a.example.com")
     }
 
+    @Test func loggedOutRowsSurviveRestartUntilForgottenOrSignedIn() async {
+        let a = "https://a.example.com", b = "https://b.example.com"
+        let store = store()
+        var events: [ExpiryEvent] = []
+        store.onExpiryEvents = { events += $0 }
+        fake.setStatus(FakeCLI.status(FakeCLI.server(a), FakeCLI.server(b)))
+        await store.refresh()
+        #expect(store.loggedOutServers.isEmpty)
+        fake.setStatus(FakeCLI.status(FakeCLI.server(b)))
+        await store.refresh()
+        #expect(store.loggedOutServers == [a])
+        #expect(store.servers.map(\.server) == [b])
+        #expect(store.overall() == .ok)
+        store.forget(b)
+        fake.setStatus(FakeCLI.status())
+        await store.refresh()
+        #expect(store.overall() == .signedOut)
+        #expect(events.isEmpty)
+
+        let again = self.store()
+        await again.refresh()
+        #expect(again.loggedOutServers == [b, a])
+        again.forget(a)
+        let restarted = self.store()
+        await restarted.refresh()
+        #expect(restarted.loggedOutServers == [b])
+        fake.setStatus(FakeCLI.status(FakeCLI.server(b)))
+        await restarted.refresh()
+        #expect(restarted.loggedOutServers.isEmpty)
+        #expect(restarted.servers.map(\.server) == [b])
+    }
+
     @Test func remembersServersAcrossLogout() async {
         fake.setStatus(FakeCLI.status(FakeCLI.server("http://localhost:3000"), FakeCLI.server("https://vl.example.com")))
         let store = store()
@@ -183,7 +215,10 @@ struct StoreActionTests {
         // Kept on disk for the next start.
         let again = self.store()
         #expect(again.knownServer == "https://vl.example.com")
-        #expect(again.memory.servers == ["http://localhost:3000", "https://vl.example.com"])
+        await again.refresh()
+        #expect(again.loggedOutServers == ["https://vl.example.com"])
+        again.update(preferences: Preferences(cliPath: FakeCLI.path, showLocalhost: true))
+        #expect(again.loggedOutServers == ["http://localhost:3000", "https://vl.example.com"])
     }
 }
 
@@ -196,10 +231,10 @@ struct ServerMemoryTests {
         #expect(memory.servers == ["https://c", "https://b"])
     }
 
-    @Test func limited() {
+    @Test func keepsAddressesBeyondTen() {
         var memory = ServerMemory()
         memory.remember((0..<15).map { "https://s\($0)" })
-        #expect(memory.servers.count == ServerMemory.limit)
+        #expect(memory.servers.count == 15)
     }
 
     @Test func realDeploymentsFirst() {

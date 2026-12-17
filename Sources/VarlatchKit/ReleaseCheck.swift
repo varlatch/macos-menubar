@@ -36,9 +36,10 @@ public struct ReleaseCache: Codable, Equatable, Sendable {
     }
 }
 
-/// When to ask GitHub for the latest CLI release (only with "check for new
-/// CLI releases" on): when the last answer is over 12 hours old, or over an
-/// hour when the panel opens, or older than the CLI installed here; never
+/// When to ask GitHub for the latest release (of the CLI, only with "check
+/// for new CLI releases" on; of the app, only for a downloaded copy with
+/// "check for new versions of this app" on): when the last answer is over 12 hours old, or over an
+/// hour when the panel opens, or older than the version installed here; never
 /// more than once an hour, failed checks included.
 public enum ReleaseRules {
     public static let backgroundMaxAge: TimeInterval = 12 * 3600
@@ -67,15 +68,18 @@ public enum ReleaseRules {
     }
 }
 
-/// The opt-in check for new CLI releases: an anonymous request to GitHub's
-/// API for varlatch/varlatch's latest release.
+/// The check for new releases of the CLI or of this app: an anonymous request
+/// to GitHub's API for the repository's latest release.
 @MainActor
 public final class ReleaseChecker: ObservableObject {
+    /// The CLI's releases.
     public nonisolated static let repository = "varlatch/varlatch"
+    /// This app's releases.
+    public nonisolated static let appRepository = "varlatch/macos-menubar"
 
     @Published public private(set) var cache: ReleaseCache
     @Published public private(set) var checking = false
-    /// Called once per release that is newer than the installed CLI.
+    /// Called once per release that is newer than the installed version.
     public var onNewRelease: ((Version) -> Void)?
 
     private let cacheURL: URL?
@@ -85,7 +89,7 @@ public final class ReleaseChecker: ObservableObject {
     /// - Parameters:
     ///   - cacheURL: where to keep the cache; nil keeps it in memory only.
     ///   - fetch: the latest release's tag, or nil when it cannot be read.
-    public init(cacheURL: URL?, fetch: @escaping () async -> String? = ReleaseChecker.latestTag,
+    public init(cacheURL: URL?, fetch: @escaping () async -> String? = { await ReleaseChecker.latestTag() },
                 now: @escaping () -> Date = Date.init) {
         self.cacheURL = cacheURL
         self.fetch = fetch
@@ -123,13 +127,13 @@ public final class ReleaseChecker: ObservableObject {
         if let cacheURL { cache.save(to: cacheURL) }
     }
 
-    public nonisolated static func releaseURL(_ version: Version) -> URL {
+    public nonisolated static func releaseURL(_ version: Version, repository: String = repository) -> URL {
         URL(string: "https://github.com/\(repository)/releases/tag/v\(version)")!
     }
 
-    /// `GET https://api.github.com/repos/varlatch/varlatch/releases/latest`,
+    /// `GET https://api.github.com/repos/<repository>/releases/latest`,
     /// without cookies or credentials.
-    public nonisolated static func latestTag() async -> String? {
+    public nonisolated static func latestTag(repository: String = repository) async -> String? {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.httpCookieStorage = nil

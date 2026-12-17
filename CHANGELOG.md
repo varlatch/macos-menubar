@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **A signed download.** Varlatch for macOS is now a normal disk image on the
+  release page, for Apple Silicon and Intel: signed with Apple Developer ID
+  and notarized by Apple. Nothing is compiled on your Mac any more.
+- **The Homebrew formula is now a cask**, which puts the same app in
+  `/Applications`. Coming from 0.5.0 or older takes a few commands once, see
+  [the README](README.md#coming-from-050-or-older). The first start of the new
+  app quits the old copy, removes its link in `~/Applications` and its
+  LaunchAgent, and opens at login as a regular login item. Settings,
+  remembered servers, sign-ins and notification permission carry over.
+- **A downloaded app says when a new version is out**, in the panel and with
+  one notification. It asks GitHub for the latest release, anonymously, at
+  most once an hour; **Check for new versions of this app** in Settings turns
+  that off. A Homebrew install never asks.
+- Opened from the disk image or straight from Downloads, the panel says to
+  move the app to Applications first, and it does not register to open at
+  login from there.
+
 ## 0.5.0 (2026-12-16)
 
 - Logged-out servers stay in the panel across restarts. Log in again

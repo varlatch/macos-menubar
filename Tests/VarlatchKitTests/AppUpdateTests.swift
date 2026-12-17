@@ -22,14 +22,6 @@ struct AppUpdateTests {
         return app.path
     }
 
-    /// Points Homebrew's opt link at a version, as `brew upgrade` does.
-    func link(opt version: String) throws {
-        let opt = root.appendingPathComponent("opt/varlatch-menubar")
-        try FileManager.default.createDirectory(at: opt.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(at: opt)
-        try FileManager.default.createSymbolicLink(atPath: opt.path, withDestinationPath: "../Cellar/varlatch-menubar/\(version)")
-    }
-
     @Test func readsABundle() throws {
         let path = bundle("Varlatch.app", version: "0.1.0", revision: "97d7b10")
         let snapshot = try #require(BundleSnapshot.read(bundleAt: path))
@@ -44,29 +36,12 @@ struct AppUpdateTests {
         #expect(stable.displayVersion == "0.1.0")
     }
 
-    @Test func homebrewInstallsAreWatchedThroughTheOptLink() {
-        #expect(AppUpdate.installedPath(forBundlePath: "/opt/homebrew/Cellar/varlatch-menubar/0.1.0/Varlatch.app") { _ in true }
-                == "/opt/homebrew/opt/varlatch-menubar/Varlatch.app")
-        #expect(AppUpdate.installedPath(forBundlePath: "/Applications/Varlatch.app") { _ in true }
-                == "/Applications/Varlatch.app")
-    }
-
-    @Test func brewUpgrade() throws {
-        let running = bundle("Cellar/varlatch-menubar/0.1.0/Varlatch.app", version: "0.1.0")
-        try link(opt: "0.1.0")
-        let installedPath = AppUpdate.installedPath(forBundlePath: running)
-        #expect(installedPath == root.appendingPathComponent("opt/varlatch-menubar/Varlatch.app").path)
-        let atLaunch = try #require(BundleSnapshot.read(bundleAt: running))
-        // Nothing new yet: the link leads to the copy that runs.
-        #expect(AppUpdate.pending(running: atLaunch, installed: BundleSnapshot.read(bundleAt: installedPath)) == nil)
-
-        bundle("Cellar/varlatch-menubar/0.2.0/Varlatch.app", version: "0.2.0", executable: "binary 2")
-        try link(opt: "0.2.0")
-        // Cleanup removes the directory the old copy runs from.
-        try FileManager.default.removeItem(at: root.appendingPathComponent("Cellar/varlatch-menubar/0.1.0"))
-        let pending = try #require(AppUpdate.pending(running: atLaunch, installed: BundleSnapshot.read(bundleAt: installedPath)))
-        #expect(pending.version == "0.2.0")
-        #expect(AppUpdate.title(running: atLaunch, installed: pending) == "Varlatch 0.2.0 is installed")
+    @Test func aNewVersionInPlace() throws {
+        let path = bundle("Applications/Varlatch.app", version: "0.6.0")
+        let atLaunch = try #require(BundleSnapshot.read(bundleAt: path))
+        bundle("Applications/Varlatch.app", version: "0.7.0", executable: "binary 2")
+        let pending = try #require(AppUpdate.pending(running: atLaunch, installed: BundleSnapshot.read(bundleAt: path)))
+        #expect(AppUpdate.title(running: atLaunch, installed: pending) == "Varlatch 0.7.0 is installed")
     }
 
     @Test func aNewBuildInPlace() throws {
@@ -85,12 +60,9 @@ struct AppUpdateTests {
     }
 
     @Test func uninstalledIsNotAnUpdate() throws {
-        let running = bundle("Cellar/varlatch-menubar/0.1.0/Varlatch.app", version: "0.1.0")
-        try link(opt: "0.1.0")
-        let installedPath = AppUpdate.installedPath(forBundlePath: running)
-        let atLaunch = try #require(BundleSnapshot.read(bundleAt: running))
-        try FileManager.default.removeItem(at: root.appendingPathComponent("opt"))
-        try FileManager.default.removeItem(at: root.appendingPathComponent("Cellar"))
-        #expect(AppUpdate.pending(running: atLaunch, installed: BundleSnapshot.read(bundleAt: installedPath)) == nil)
+        let path = bundle("Applications/Varlatch.app", version: "0.6.0")
+        let atLaunch = try #require(BundleSnapshot.read(bundleAt: path))
+        try FileManager.default.removeItem(at: root)
+        #expect(AppUpdate.pending(running: atLaunch, installed: BundleSnapshot.read(bundleAt: path)) == nil)
     }
 }

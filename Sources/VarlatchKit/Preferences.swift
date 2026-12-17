@@ -11,6 +11,7 @@ public struct Preferences: Equatable, Sendable {
         public static let showLocalhost = "showLocalhost"
         public static let sessionHours = "sessionHours"
         public static let checkUpdates = "checkUpdates"
+        public static let checkAppUpdates = "checkAppUpdates"
         public static let launchAtLogin = "launchAtLogin"
     }
 
@@ -28,11 +29,14 @@ public struct Preferences: Equatable, Sendable {
     /// How long a new sign-in lasts: 0 for the server's default, else 1 to 24.
     public var sessionHours: Int
     public var checkUpdates: Bool
+    /// Look for new releases of this app; used only by a downloaded copy,
+    /// which nothing else updates.
+    public var checkAppUpdates: Bool
     public var launchAtLogin: Bool
 
     public init(refreshInterval: Int = defaultRefreshInterval, cliPath: String = "", notifyExpiry: Bool = true,
                 showWhenLoggedOut: Bool = true, showLocalhost: Bool = false, sessionHours: Int = 0,
-                checkUpdates: Bool = false, launchAtLogin: Bool = true) {
+                checkUpdates: Bool = false, checkAppUpdates: Bool = true, launchAtLogin: Bool = true) {
         self.refreshInterval = max(Self.minimumRefreshInterval, refreshInterval)
         self.cliPath = cliPath
         self.notifyExpiry = notifyExpiry
@@ -40,6 +44,7 @@ public struct Preferences: Equatable, Sendable {
         self.showLocalhost = showLocalhost
         self.sessionHours = (1...24).contains(sessionHours) ? sessionHours : 0
         self.checkUpdates = checkUpdates
+        self.checkAppUpdates = checkAppUpdates
         self.launchAtLogin = launchAtLogin
     }
 
@@ -52,6 +57,7 @@ public struct Preferences: Equatable, Sendable {
         Key.showLocalhost: false,
         Key.sessionHours: 0,
         Key.checkUpdates: false,
+        Key.checkAppUpdates: true,
         Key.launchAtLogin: true,
     ]
 
@@ -69,6 +75,7 @@ public struct Preferences: Equatable, Sendable {
                   showLocalhost: bool(Key.showLocalhost),
                   sessionHours: int(Key.sessionHours),
                   checkUpdates: bool(Key.checkUpdates),
+                  checkAppUpdates: bool(Key.checkAppUpdates),
                   launchAtLogin: bool(Key.launchAtLogin))
     }
 

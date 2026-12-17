@@ -47,6 +47,14 @@ struct PanelView: View {
                         Divider().padding(.horizontal, 14).padding(.vertical, 4)
                         AppUpdateView(title: AppUpdate.title(running: running, installed: update))
                     }
+                    if controller.loginItem.install == .notMoved {
+                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                        MoveAppView()
+                    }
+                    if let version = controller.availableAppRelease {
+                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                        AppReleaseView(version: version)
+                    }
                     if let version = controller.availableRelease {
                         Divider().padding(.horizontal, 14).padding(.vertical, 4)
                         UpdateView(version: version)

@@ -2,52 +2,53 @@ import AppKit
 import ServiceManagement
 import VarlatchKit
 
-/// Launch at login. A Homebrew install uses a LaunchAgent that opens the
-/// stable opt link, since `brew upgrade` removes the versioned directory the
-/// app runs from; anywhere else the app is a login item (`SMAppService`).
+/// Launch at login: the app in an Applications folder is a login item
+/// (`SMAppService`).
 @MainActor
 final class LoginItemController {
     private(set) var lastError = ""
 
-    var method: LaunchAtLoginMethod { LaunchAtLoginMethod.method(forBundlePath: Bundle.main.bundlePath) }
-
-    /// Installed with Homebrew or in an Applications folder, rather than a
-    /// build in a checkout, which should not become a login item by itself.
-    var isInstalled: Bool {
-        if case .launchAgent = method { return true }
-        return Bundle.main.bundlePath.contains("/Applications/")
-    }
+    let install = AppInstall.kind(ofBundlePath: Bundle.main.bundlePath)
 
     /// At launch, make the system match the setting (on by default), but
     /// leave a development build alone.
     func reconcileAtLaunch(wanted: Bool) {
-        guard isInstalled else { return }
+        guard install.isInstalled else { return }
         set(wanted)
     }
 
+    /// The signed app in an Applications folder takes over from a copy the
+    /// Homebrew formula installed: quits it, and removes its LaunchAgent and
+    /// its link in `~/Applications`. Returns what it did, for the debug
+    /// state. Run before `reconcileAtLaunch`, which then registers this copy.
+    func retireFormulaCopy() -> [String] {
+        guard install == .homebrewCask || install == .download else { return [] }
+        var done: [String] = []
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.varlatch.menubar")
+        where app.processIdentifier != getpid() && FormulaLeftovers.isFormulaCopy(app.bundleURL?.path ?? "") {
+            app.terminate()
+            done.append("quit \(app.bundleURL?.path ?? "")")
+        }
+        if let agent = FormulaLeftovers.agent(), (try? FileManager.default.removeItem(at: agent)) != nil {
+            Self.bootout()
+            done.append("removed \(agent.path)")
+        }
+        if let link = FormulaLeftovers.link(), (try? FileManager.default.removeItem(at: link)) != nil {
+            done.append("removed \(link.path)")
+        }
+        return done
+    }
+
     func set(_ wanted: Bool) {
+        // A path on the disk image, or macOS's temporary copy, is gone at
+        // the next login. The panel says to move the app first.
+        guard install != .notMoved else { return }
         do {
-            switch method {
-            case .loginItem:
-                let service = SMAppService.mainApp
-                if wanted, service.status == .notRegistered || service.status == .notFound {
-                    try service.register()
-                } else if !wanted, service.status == .enabled || service.status == .requiresApproval {
-                    try service.unregister()
-                }
-            case .launchAgent(let appPath):
-                let url = LaunchAtLoginMethod.agentURL()
-                let plist = LaunchAtLoginMethod.agentPlist(appPath: appPath)
-                if wanted {
-                    if (try? Data(contentsOf: url)) != plist {
-                        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                                withIntermediateDirectories: true)
-                        try plist.write(to: url, options: .atomic)
-                    }
-                } else if FileManager.default.fileExists(atPath: url.path) {
-                    try FileManager.default.removeItem(at: url)
-                    Self.bootout()
-                }
+            let service = SMAppService.mainApp
+            if wanted, service.status == .notRegistered || service.status == .notFound {
+                try service.register()
+            } else if !wanted, service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
             }
             lastError = ""
         } catch {
@@ -58,26 +59,18 @@ final class LoginItemController {
     enum Status: String { case on, off, needsApproval }
 
     var status: Status {
-        switch method {
-        case .loginItem:
-            switch SMAppService.mainApp.status {
-            case .enabled: return .on
-            case .requiresApproval: return .needsApproval
-            default: return .off
-            }
-        case .launchAgent:
-            let url = LaunchAtLoginMethod.agentURL()
-            guard FileManager.default.fileExists(atPath: url.path) else { return .off }
-            // A new agent reads as not found until it has been loaded once.
-            return SMAppService.statusForLegacyPlist(at: url) == .requiresApproval ? .needsApproval : .on
+        switch SMAppService.mainApp.status {
+        case .enabled: return .on
+        case .requiresApproval: return .needsApproval
+        default: return .off
         }
     }
 
-    /// Unloads the agent if a login loaded it; nothing to do otherwise.
+    /// Unloads the formula's agent if a login loaded it; nothing to do otherwise.
     private static func bootout() {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["bootout", "gui/\(getuid())/\(LaunchAtLoginMethod.agentLabel)"]
+        process.arguments = ["bootout", "gui/\(getuid())/\(FormulaLeftovers.agentLabel)"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()

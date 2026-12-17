@@ -180,3 +180,57 @@ struct AppUpdateView: View {
         .padding(.vertical, 8)
     }
 }
+
+/// A newer release of this app, for a downloaded copy: nothing else updates it.
+@MainActor
+struct AppReleaseView: View {
+    let version: Version
+    @EnvironmentObject private var controller: AppController
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 15))
+                .foregroundStyle(.orange)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Varlatch for macOS \(version.description) is available")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Download it, quit Varlatch, and replace the copy in Applications.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Button("Download") { controller.openAppRelease(version) }
+                    .controlSize(.small)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+}
+
+/// The app was opened from its disk image or where it was downloaded, where
+/// it cannot open at login or be replaced by an update.
+struct MoveAppView: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "folder")
+                .font(.system(size: 15))
+                .foregroundStyle(.orange)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Move Varlatch to Applications")
+                    .font(.system(size: 12, weight: .medium))
+                Text("Quit it, drag it into the Applications folder, and open it there. Until then it cannot open at login.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+}

@@ -13,7 +13,7 @@ import VarlatchKit
 /// cancel, verify, logout, and for remote renewal ask-on-phone,
 /// cancel-remote-renewal, open-remote-renewal-page, remote-renewal-on,
 /// remote-renewal-off, clean-up; quit; and check-releases (when the once-an-hour
-/// rule allows), install-cli (opens Terminal), check-app-update, and
+/// rule allows), check-app-releases (the same, for this app), install-cli (opens Terminal), check-app-update, and
 /// restart (only with a newer copy installed).
 @MainActor
 enum DebugHooks {
@@ -42,6 +42,7 @@ enum DebugHooks {
             "logout": { firstServer.map(AppController.shared.logout) },
             "quit": { NSApp.terminate(nil) },
             "check-releases": { AppController.shared.checkReleases(maxAge: 0) },
+            "check-app-releases": { AppController.shared.checkAppReleases(maxAge: 0) },
             "install-cli": { AppController.shared.installCLI() },
             "check-app-update": { AppController.shared.checkInstalledUpdate() },
             "restart": { AppController.shared.restartToUpdate() },
@@ -137,6 +138,8 @@ enum DebugHooks {
             "availableRelease": controller.availableRelease?.description ?? "",
             "runningApp": controller.runningApp.map { "\($0.displayVersion) at \($0.path)" } ?? "",
             "installedUpdate": controller.installedUpdate.map { "\($0.displayVersion) at \($0.path)" } ?? "",
+            "appInstall": "\(controller.loginItem.install)",
+            "availableAppRelease": controller.availableAppRelease?.description ?? "",
             "processIdentifier": Int(ProcessInfo.processInfo.processIdentifier),
             "releaseCache": "\(controller.releases.cache)",
             "verifying": store.verifying,
@@ -147,7 +150,6 @@ enum DebugHooks {
             "toolTip": StatusItem.button?.toolTip ?? "",
             "panelOpen": StatusItem.isPanelOpen,
             "notificationAuthorization": controller.notifier.authorization,
-            "launchMethod": "\(controller.loginItem.method)",
             "loginItemStatus": controller.loginItem.status.rawValue,
             "loginItemError": controller.loginItem.lastError,
             "preferences": "\(store.preferences)",

@@ -1,0 +1,207 @@
+name: Release
+
+# Builds, signs, notarizes and publishes Varlatch.app for a vX.Y.Z tag
+# (docs/releasing.md). The jobs are separate on purpose:
+#
+#   build      compiles the universal app and runs the tests; no secrets
+#   sign       signs and notarizes it. The only job that sees the Developer
+#              ID key and the notary key: both are in the apple-signing
+#              environment, which GitHub opens for v* tags only, so a pull
+#              request or a branch cannot reach them. It runs nothing that
+#              was built, only Apple's tools and scripts/sign-release.sh
+#   check      a fresh Mac looks at the disk image as a person's would
+#   publish    the GitHub release; only for a pushed tag
+#   published  the same checks on the file people download
+#
+# Each job hands the next one its file's hash. A failure anywhere before
+# publish means no release: there is no unsigned fallback.
+#
+# Run by hand ("Run workflow", any ref), it does everything but publish: a
+# dry run. The signed disk image is kept as an artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp into the dry run's app"
+        default: "0.0.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Version
+        id: version
+        env:
+          VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+        run: |
+          version=${VERSION#v}
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::not a version: $version"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+            grep -q "^## $version (" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Tests
+        run: scripts/test.sh
+      - name: Build the universal app
+        id: build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          scripts/bundle.sh --version "$VERSION" --universal
+          ditto -c -k --keepParent build/Varlatch.app "$RUNNER_TEMP/Varlatch-unsigned.zip"
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/Varlatch-unsigned.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/Varlatch-unsigned.zip
+          if-no-files-found: error
+          # As long as a failed run can be run again.
+          retention-days: 30
+
+  sign:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 120
+    environment: apple-signing
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned
+      - name: The app is the one just built
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          echo "$SHA256  $RUNNER_TEMP/unsigned/Varlatch-unsigned.zip" | shasum -a 256 --check --strict -
+          ditto -x -k "$RUNNER_TEMP/unsigned/Varlatch-unsigned.zip" "$RUNNER_TEMP/app"
+      - name: Sign and notarize
+        id: sign
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          scripts/sign-release.sh --app "$RUNNER_TEMP/app/Varlatch.app" --version "$VERSION" --output "$RUNNER_TEMP/signed"
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/signed/Varlatch-$VERSION.dmg" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: ${{ runner.temp }}/signed/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  check:
+    needs: [build, sign]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: signed
+      - name: Signature, notarization and Gatekeeper
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.sign.outputs.sha256 }}
+        run: |
+          echo "$SHA256  signed/Varlatch-$VERSION.dmg" | shasum -a 256 --check --strict -
+          scripts/check-release.sh "signed/Varlatch-$VERSION.dmg" "$VERSION"
+      - name: The signed app starts
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mount" "signed/Varlatch-$VERSION.dmg"
+          "$RUNNER_TEMP/mount/Varlatch.app/Contents/MacOS/Varlatch" &
+          app=$!
+          sleep 10
+          kill -0 "$app" || { echo "::error::the signed app did not stay running"; exit 1; }
+          kill "$app"
+
+  publish:
+    needs: [build, sign, check]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: signed
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.sign.outputs.sha256 }}
+        run: |
+          cd signed
+          dmg="Varlatch-$VERSION.dmg"
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the signing job reported no hash"; exit 1; }
+          echo "$SHA256  $dmg" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          awk -v v="$VERSION" 'index($0, "## " v " (") == 1 { f = 1; next } f && /^## / { exit } f' ../CHANGELOG.md > ../notes.md
+          test -s ../notes.md
+          {
+            echo
+            echo "---"
+            echo
+            echo "**Install:** open \`$dmg\` and drag Varlatch into Applications, or run \`brew install --cask varlatch/tap/varlatch-menubar\`. For macOS 13 and newer, on Apple Silicon and Intel. Signed with Apple Developer ID and notarized by Apple."
+          } >> ../notes.md
+          gh release create "$GITHUB_REF_NAME" "$dmg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Varlatch for macOS $VERSION" --notes-file ../notes.md
+
+  published:
+    needs: [build, publish]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: The published download
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mkdir download && cd download
+          for file in "Varlatch-$VERSION.dmg" SHA256SUMS; do
+            curl -fsSL --retry 5 --retry-all-errors -O "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$file"
+          done
+          shasum -a 256 --check --strict SHA256SUMS
+          ../scripts/check-release.sh "Varlatch-$VERSION.dmg" "$VERSION"

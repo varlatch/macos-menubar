@@ -31,6 +31,9 @@ final class AppController: ObservableObject {
     /// Renewing a session from another device (ADR-0074).
     let remote: RemoteRenewalController
     let releases = ReleaseChecker(cacheURL: AppSupport.directory.appendingPathComponent("update.json"))
+    /// This app's own releases, for a downloaded copy.
+    let appReleases = ReleaseChecker(cacheURL: AppSupport.directory.appendingPathComponent("app-update.json"),
+                                     fetch: { await ReleaseChecker.latestTag(repository: ReleaseChecker.appRepository) })
     let notifier = Notifier()
     let loginItem = LoginItemController()
     /// Servers with a logout running.
@@ -125,10 +128,15 @@ final class AppController: ObservableObject {
             guard let self else { return }
             self.notifier.postRelease(version, current: self.store.cliVersion, update: self.update(to: version))
         }
-        releases.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] in self?.objectWillChange.send() }
-            .store(in: &subscriptions)
+        appReleases.onNewRelease = { [weak self] version in
+            self?.notifier.postAppRelease(version, current: self?.appVersion)
+        }
+        for checker in [releases, appReleases] {
+            checker.objectWillChange
+                .receive(on: RunLoop.main)
+                .sink { [weak self] in self?.objectWillChange.send() }
+                .store(in: &subscriptions)
+        }
         // A newly installed CLI can make the cached release old news.
         store.$cliVersion
             .removeDuplicates()
@@ -137,11 +145,15 @@ final class AppController: ObservableObject {
             .store(in: &subscriptions)
 
         store.start()
+        DebugHooks.record("retiredFormulaCopy", loginItem.retireFormulaCopy())
         loginItem.reconcileAtLaunch(wanted: store.preferences.launchAtLogin)
         // Hourly; the rules decide whether that is a request.
         let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in
             let controller = self
-            Task { @MainActor in controller?.checkReleases(maxAge: ReleaseRules.backgroundMaxAge) }
+            Task { @MainActor in
+                controller?.checkReleases(maxAge: ReleaseRules.backgroundMaxAge)
+                controller?.checkAppReleases(maxAge: ReleaseRules.backgroundMaxAge)
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         releaseTimer = timer
@@ -157,6 +169,7 @@ final class AppController: ObservableObject {
             // After the first read of the CLI version.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             checkReleases(maxAge: ReleaseRules.backgroundMaxAge)
+            checkAppReleases(maxAge: ReleaseRules.backgroundMaxAge)
         }
         DebugHooks.install()
 
@@ -180,6 +193,7 @@ final class AppController: ObservableObject {
         if new.launchAtLogin != old.launchAtLogin { loginItem.set(new.launchAtLogin) }
         if new.notifyExpiry && !old.notifyExpiry { notifier.requestPermission() }
         if new.checkUpdates && !old.checkUpdates { checkReleases(maxAge: ReleaseRules.backgroundMaxAge) }
+        if new.checkAppUpdates && !old.checkAppUpdates { checkAppReleases(maxAge: ReleaseRules.backgroundMaxAge) }
         DebugHooks.writeState()
     }
 
@@ -340,23 +354,42 @@ final class AppController: ObservableObject {
             await browser.refresh(servers: store.servers.map(\.server))
             await remote.checkCapability(version: store.cliVersion)
             checkReleases(maxAge: ReleaseRules.panelMaxAge)
+            checkAppReleases(maxAge: ReleaseRules.panelMaxAge)
             DebugHooks.writeState()
         }
     }
 
     // MARK: The app's own updates
 
-    /// Where the installed copy of this app is: Homebrew's opt link, or
-    /// this bundle.
-    var installedAppPath: String {
-        AppUpdate.installedPath(forBundlePath: Bundle.main.bundlePath)
+    var appVersion: Version? { (runningApp?.version).flatMap(Version.init) }
+
+    /// Whether this copy looks for its own new releases: only a downloaded
+    /// one, since `brew upgrade` takes care of the others.
+    var checksAppReleases: Bool {
+        loginItem.install == .download && store.preferences.checkAppUpdates
     }
 
-    /// Looks for a newer copy of the app installed while this one runs,
-    /// such as after `brew upgrade`, and notifies once per copy.
+    func checkAppReleases(maxAge: TimeInterval) {
+        guard checksAppReleases else { return }
+        Task { await appReleases.check(current: appVersion, maxAge: maxAge) }
+    }
+
+    /// A newer release of this app to download. Not while a newer copy is
+    /// already installed and only waits for a restart.
+    var availableAppRelease: Version? {
+        checksAppReleases && installedUpdate == nil ? appReleases.available(current: appVersion) : nil
+    }
+
+    /// The release's page, with the download and its notes.
+    func openAppRelease(_ version: Version) {
+        openExternal(ReleaseChecker.releaseURL(version, repository: ReleaseChecker.appRepository).absoluteString)
+    }
+
+    /// Looks for a newer copy of the app put in this one's place while it
+    /// runs, and notifies once per copy.
     func checkInstalledUpdate() {
         guard let runningApp else { return }
-        let pending = AppUpdate.pending(running: runningApp, installed: BundleSnapshot.read(bundleAt: installedAppPath))
+        let pending = AppUpdate.pending(running: runningApp, installed: BundleSnapshot.read(bundleAt: Bundle.main.bundlePath))
         if pending != installedUpdate { installedUpdate = pending }
         if let pending, pending != notifiedUpdate {
             notifiedUpdate = pending
@@ -379,7 +412,7 @@ final class AppController: ObservableObject {
         helper.arguments = [
             "-c",
             #"i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; exec /usr/bin/open "$2""#,
-            "varlatch-restart", String(ProcessInfo.processInfo.processIdentifier), installedAppPath,
+            "varlatch-restart", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
         ]
         helper.standardInput = FileHandle.nullDevice
         helper.standardOutput = FileHandle.nullDevice

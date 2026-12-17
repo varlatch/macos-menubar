@@ -17,6 +17,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         static let release = "release"
         static let releaseUpdate = "release-update"
         static let appUpdate = "app-update"
+        static let appRelease = "app-release"
         static let outcome = "outcome"
     }
 
@@ -27,6 +28,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         static let update = "update"
         static let notes = "notes"
         static let restart = "restart"
+        static let download = "download"
     }
 
     /// Notifications need the bundle identifier, so a bare `swift run` has none.
@@ -58,6 +60,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             category(Category.expiredDevice, [login, another]),
             category(Category.failedDevice, [useAnother]),
             category(Category.appUpdate, [UNNotificationAction(identifier: Action.restart, title: "Restart Now")]),
+            category(Category.appRelease, [UNNotificationAction(identifier: Action.download, title: "Download")]),
             category(Category.release, [UNNotificationAction(identifier: Action.notes, title: "Release Notes")]),
             category(Category.releaseUpdate, [UNNotificationAction(identifier: Action.update, title: "Update"),
                                               UNNotificationAction(identifier: Action.notes, title: "Release Notes")]),
@@ -182,6 +185,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         DebugHooks.record("notified", ["[\(content.categoryIdentifier)] \(title)"])
     }
 
+    /// A newer release of this app to download, once per release.
+    func postAppRelease(_ version: Version, current: Version?) {
+        let content = UNMutableNotificationContent()
+        content.title = "Varlatch for macOS \(version) is available"
+        let have = current.map { " You have \($0)." } ?? ""
+        content.body = "Download it, quit Varlatch, and replace the copy in Applications.\(have)"
+        content.categoryIdentifier = Category.appRelease
+        content.userInfo = ["version": version.description]
+        deliver("app-release", content)
+        DebugHooks.record("notified", ["[\(content.categoryIdentifier)] \(content.title)"])
+    }
+
     /// A link opened in the default browser instead of the chosen one, or a
     /// browser choice that could not be changed. Never holds the link.
     func postBrowser(_ message: String, isError: Bool) {
@@ -235,6 +250,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 if let server { controller.signInFromAnotherDevice(to: server) }
             case Action.restart:
                 controller.restartToUpdate()
+            case Action.download:
+                if let version { controller.openAppRelease(version) }
             case Action.update:
                 if let version { controller.updateCLI(to: version) }
             case Action.notes:

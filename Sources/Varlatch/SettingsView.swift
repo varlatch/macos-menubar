@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage(Preferences.Key.sessionHours) private var sessionHours = 0
     @AppStorage(Preferences.Key.cliPath) private var cliPath = ""
     @AppStorage(Preferences.Key.checkUpdates) private var checkUpdates = false
+    @AppStorage(Preferences.Key.checkAppUpdates) private var checkAppUpdates = true
     @State private var loginStatus = LoginItemController.Status.off
     /// Edited here, applied on Return or Choose, not on every keystroke.
     @State private var cliPathDraft = ""
@@ -66,6 +67,9 @@ struct SettingsView: View {
                         .textSelection(.enabled)
                 }
                 Toggle("Check for new CLI releases", isOn: $checkUpdates)
+                if AppController.shared.loginItem.install == .download {
+                    Toggle("Check for new versions of this app", isOn: $checkAppUpdates)
+                }
             } footer: {
                 VStack(alignment: .leading, spacing: 12) {
                     footnote("Leave the path empty to find the CLI in /opt/homebrew/bin, /usr/local/bin, or ~/.local/bin. "

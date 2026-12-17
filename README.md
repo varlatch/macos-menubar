@@ -19,10 +19,12 @@
   <img src="assets/screenshot.png" width="386" alt="The Varlatch panel: two servers, one with 5h 41m left and one expiring with 1h 11m left, both verified, with Renew buttons, Verify and Dashboard at the top, and the CLI version at the bottom">
 </p>
 
+**[Download for macOS](https://github.com/varlatch/macos-menubar/releases/latest)**
+(13 or newer, Apple Silicon and Intel; signed and notarized), or with Homebrew:
+
 ```bash
-brew install varlatch/tap/varlatch varlatch/tap/varlatch-menubar
-mkdir -p ~/Applications && ln -sfn "$(brew --prefix)/opt/varlatch-menubar/Varlatch.app" ~/Applications/Varlatch.app
-open ~/Applications/Varlatch.app
+brew trust varlatch/tap
+brew install --cask varlatch/tap/varlatch-menubar
 ```
 
 Everything it shows comes from `varlatch status --json`, which reads local
@@ -186,13 +188,18 @@ against `SHA256SUMS` and asks before replacing anything. A CLI built from
 a source checkout, or installed some other way, gets the release notes. A
 new release also triggers one notification.
 
-The app itself updates with Homebrew: `brew upgrade varlatch-menubar`. A
-running app keeps its old code until it is opened again, so it watches
-where it is installed (Homebrew's `opt` link, or its own bundle when
-installed some other way). Within a minute of an upgrade, or when you open
-the panel, it shows "Varlatch 0.2.0 is installed" with **Restart**, and one
-notification with **Restart Now**. Restart waits while a sign-in is under
-way, since quitting would cancel it.
+The app itself:
+
+- **Installed with Homebrew:** `brew upgrade varlatch-menubar`.
+- **Downloaded:** the panel and one notification say when a new version is
+  out, with **Download**, which opens its page. Quit Varlatch and replace the
+  copy in Applications. Turn the check off with **Check for new versions of
+  this app** in Settings.
+
+Homebrew quits a running app and opens the new version. After replacing the
+app by hand while it runs, the panel and one notification offer **Restart**
+within a minute. Restart waits while a sign-in is under way, since quitting
+would cancel it.
 
 ## Privacy
 
@@ -202,13 +209,15 @@ no network requests and never uses a stored credential. The app never reads
 the credentials file itself. The only network requests are the ones you
 start with a click (sign in, renew, verify, log out, remote renewal), the
 CLI's own requests when the app asks for a remote renewal on its own (see
-[Renew from your phone](#renew-from-your-phone)) and, with **Check for
-new CLI releases** on, an anonymous request for the latest release to
-GitHub's API, cached in
-`~/Library/Application Support/com.varlatch.menubar/update.json`. That
-check runs twice a day in the background, again when you open the panel and
+[Renew from your phone](#renew-from-your-phone)) and anonymous requests to
+GitHub's API for the latest release: of the CLI with **Check for new CLI
+releases** on (off by default), and of this app with **Check for new versions
+of this app** on (on by default, and only in a downloaded copy; a Homebrew
+install never asks). The answers are kept in `update.json` and
+`app-update.json` in `~/Library/Application Support/com.varlatch.menubar/`.
+Each check runs twice a day in the background, again when you open the panel and
 the last one is over an hour old, and when the cache names an older release
-than the CLI you have; never more than once an hour. The servers you used
+than the version you have; never more than once an hour. The servers you used
 are remembered in `servers.json` in the same directory. The browsers and
 profiles come from `varlatch browser list --json`, which reads only the
 browsers' profile lists; their names, accounts and pictures stay in the
@@ -232,6 +241,7 @@ defaults (`defaults read com.varlatch.menubar`):
 - **CLI path** (automatic): the CLI to run, for one installed somewhere
   else or a development build. **Choose…** picks the file.
 - **Check for new CLI releases** (off).
+- **Check for new versions of this app** (on; shown only in a downloaded copy).
 
 ## Finding the CLI
 
@@ -242,60 +252,59 @@ so a pre-0.50 release CLI finds `node` too.
 
 ## Opening at login
 
-Installed with Homebrew, the app runs from a versioned directory that
-`brew upgrade` replaces, so it opens at login through a LaunchAgent
-(`~/Library/LaunchAgents/com.varlatch.menubar.login.plist`) that opens
-Homebrew's stable `opt` link. Installed anywhere else, it is a regular
-login item. Either way, it shows as "Varlatch" in **System Settings >
-General > Login Items & Extensions**, and **Open at login** turns it off.
+On its first start from an Applications folder, the app registers as a login
+item. It shows as "Varlatch" in **System Settings > General > Login Items &
+Extensions**, and **Open at login** in its Settings turns it off.
 
 ## Install
 
-Needs macOS 13 or newer and [Homebrew](https://brew.sh), which brings
-Apple's Command Line Tools along; Xcode is not needed.
+Needs macOS 13 or newer, on Apple Silicon or Intel. The app is signed with
+Apple Developer ID and notarized by Apple.
+
+**Download:** open `Varlatch-X.Y.Z.dmg` from the
+[latest release](https://github.com/varlatch/macos-menubar/releases/latest),
+drag Varlatch into Applications, and open it there. The first time, macOS asks
+whether to open an app downloaded from the internet: choose **Open**. The app
+then helps you install the `varlatch` CLI if you do not have it.
+
+**Homebrew:** this installs the same app into `/Applications`, with the CLI:
 
 ```bash
-brew install varlatch/tap/varlatch varlatch/tap/varlatch-menubar
-```
-
-This builds the app from source on your Mac and installs it with the
-`varlatch` CLI (and Node.js for CLI releases before 0.50). Homebrew loads formulae
-from a tap like varlatch/tap only once you trust them, and installing a
-formula by its full name trusts it; the app needs the CLI, so name both
-(or run `brew trust varlatch/tap` first). Built here, the app is not
-quarantined, so it opens without a Gatekeeper prompt.
-
-Homebrew does not write to `/Applications`, so link the app into
-`~/Applications` once, which makes it show in Finder, Spotlight, and
-Launchpad. The link points at Homebrew's stable `opt` path, so it survives
-upgrades:
-
-```bash
-mkdir -p ~/Applications
-ln -sfn "$(brew --prefix)/opt/varlatch-menubar/Varlatch.app" ~/Applications/Varlatch.app
-open ~/Applications/Varlatch.app
+brew trust varlatch/tap
+brew install --cask varlatch/tap/varlatch-menubar
+open /Applications/Varlatch.app
 ```
 
 On its first start the app asks to send notifications, opens its panel, and
 sets itself to open at login.
 
-**Upgrade** with `brew upgrade varlatch-menubar` (and `brew upgrade
-varlatch` for the CLI). The app then offers to restart into the new
-version (from 0.2.0 on; quit and reopen 0.1.0 by hand).
+**Uninstall:** turn off **Open at login** in Settings first, quit the app,
+then run `brew uninstall --cask varlatch-menubar`, or move Varlatch from
+Applications to the Trash. Its settings are in
+`defaults read com.varlatch.menubar` and its state in
+`~/Library/Application Support/com.varlatch.menubar`; delete them too for a
+clean slate (`brew uninstall --cask --zap varlatch-menubar` does). The CLI and
+your sign-ins stay until you remove them (`brew uninstall varlatch`).
 
-**Uninstall:** turn off **Open at login** in Settings first (or delete
-`~/Library/LaunchAgents/com.varlatch.menubar.login.plist`), quit the app,
-then:
+### Coming from 0.5.0 or older
+
+Those versions came from a Homebrew formula that compiled the app on your Mac
+and opened it through a link in `~/Applications`. The formula is now a cask:
 
 ```bash
-brew uninstall varlatch-menubar
-rm ~/Applications/Varlatch.app
+brew update
+brew trust varlatch/tap
+brew uninstall --formula varlatch-menubar
+brew install --cask varlatch/tap/varlatch-menubar
+open /Applications/Varlatch.app
 ```
 
-Its settings are in `defaults read com.varlatch.menubar` and its state in
-`~/Library/Application Support/com.varlatch.menubar`; delete them too for a
-clean slate. The CLI and your sign-ins stay until you remove them
-(`brew uninstall varlatch`).
+If you trust the whole tap, `brew update` installs the cask by itself; run the
+rest all the same. Open the new app once: it quits the old copy,
+removes the old `~/Applications/Varlatch.app` link and LaunchAgent
+(`com.varlatch.menubar.login.plist`), and opens itself at login instead, if
+you had that on. Your settings, remembered servers, sign-ins and notification
+permission carry over.
 
 ## Building from source
 
@@ -308,7 +317,9 @@ open build/Varlatch.app
 ```
 
 `scripts/bundle.sh --version 1.2.3` sets the app's version (default: the
-latest `v*` tag). Options after `--` go to `swift build`.
+latest `v*` tag), and `--universal` builds for Apple Silicon and Intel.
+Options after `--` go to `swift build`. How releases are built, signed and
+checked: [docs/releasing.md](docs/releasing.md).
 
 ## Development
 
@@ -339,7 +350,7 @@ answers `notifyutil -p com.varlatch.menubar.debug.<name>`, where `<name>` is
 `dump-state`, `open-panel`, `settings`, `refresh`, `sign-in`, `device`,
 `cancel`, `verify`, `logout`, `ask-on-phone`, `cancel-remote-renewal`,
 `open-remote-renewal-page`, `remote-renewal-on`, `remote-renewal-off`,
-`clean-up`, `quit`, `check-releases`, `install-cli`, `check-app-update`, or
+`clean-up`, `quit`, `check-releases`, `check-app-releases`, `install-cli`, `check-app-update`, or
 `restart` (the actions use the first server shown).
 
 See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release.

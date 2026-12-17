@@ -43,22 +43,10 @@ public struct BundleSnapshot: Equatable, Sendable {
     }
 }
 
-/// Noticing that a newer copy of the app was installed while it runs. A
-/// running app keeps running its old code after `brew upgrade` (which may
-/// even remove the directory it runs from) until it is opened again.
+/// Noticing that a newer copy of the app was installed while it runs, in the
+/// place it runs from. A running app keeps running its old code until it is
+/// opened again.
 public enum AppUpdate {
-    /// Where the installed copy of the app is: Homebrew's `opt` link for a
-    /// Homebrew install, since `brew upgrade` installs into a new versioned
-    /// directory and moves the link; anywhere else, the bundle itself, which
-    /// an update replaces in place.
-    public static func installedPath(forBundlePath bundlePath: String,
-                                     exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String {
-        if case .launchAgent(let optPath) = LaunchAtLoginMethod.method(forBundlePath: bundlePath, exists: exists) {
-            return optPath
-        }
-        return bundlePath
-    }
-
     /// The installed copy, when it is not the one running: a newer version,
     /// or a new build of the same one. Nil when it is the same, or when
     /// there is no installed copy (the app was uninstalled).

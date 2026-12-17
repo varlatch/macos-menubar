@@ -83,7 +83,8 @@ jobs:
   sign:
     needs: build
     runs-on: macos-latest
-    timeout-minutes: 120
+    # Two notarizations, each tried three times for up to 30 minutes.
+    timeout-minutes: 200
     environment: apple-signing
     outputs:
       sha256: ${{ steps.sign.outputs.sha256 }}

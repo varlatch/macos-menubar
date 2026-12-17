@@ -90,6 +90,7 @@ notarize() {
     id=$(plutil -extract id raw "$work/notary.json" 2> /dev/null) || id=""
     status=$(plutil -extract status raw "$work/notary.json" 2> /dev/null) || status=""
     echo "sign-release: notarization of $(basename "$file"): ${status:-no answer} ${id}"
+    [ -n "$status" ] || cat "$work/notary.json"
     if [ -n "$id" ]; then
       xcrun notarytool log "$id" --key "$work/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
         --issuer "$APPLE_NOTARY_ISSUER_ID" || true
@@ -121,6 +122,8 @@ codesign --verify --strict --deep --verbose=2 "$app"
 ditto -c -k --keepParent "$app" "$work/Varlatch.zip"
 notarize "$work/Varlatch.zip"
 staple "$app"
+# The ticket is a new file, and this script's files are private by default.
+chmod -R go=rX "$app"
 
 dmg="$output/Varlatch-$version.dmg"
 rm -f "$dmg"

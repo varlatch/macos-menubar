@@ -4,6 +4,6 @@
 # ties the login item, notification permission and the user's Keychain
 # decisions to them.
 # shellcheck disable=SC2034
-TEAM_ID=@TEAM_ID@
+TEAM_ID=2S65PHTWUR
 # shellcheck disable=SC2034
 APP_IDENTIFIER=com.varlatch.menubar

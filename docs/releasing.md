@@ -10,7 +10,7 @@ result on a fresh Mac, and publishes `Varlatch-X.Y.Z.dmg` with `SHA256SUMS`.
 | | |
 | --- | --- |
 | Certificate | Developer ID Application, issued by Apple's G2 Sub-CA |
-| Team ID | `@TEAM_ID@` |
+| Team ID | `2S65PHTWUR` |
 | Signing identifier | `com.varlatch.menubar` (the CLI's is `com.varlatch.cli`) |
 
 [`scripts/apple-identity.sh`](../scripts/apple-identity.sh) holds both values
@@ -48,9 +48,10 @@ included. Only the `sign` job names it. That job runs no code from the build.
 | `APPLE_NOTARY_KEY_P8` | An App Store Connect team API key, used for notarization only |
 | `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | Which key it is |
 
-The certificate lasts five years. A new one from the same team keeps the Team
-ID, so renewing changes nothing for users. Apps signed and timestamped before
-it expired keep working. If the key leaks, revoke the certificate at
+The certificate expires on 16 January 2028. Replace it here and in
+varlatch/varlatch before then, or releases stop at the signing step. A new one
+from the same team keeps the Team ID, so renewing changes nothing for users.
+Apps signed and timestamped before it expired keep working. If the key leaks, revoke the certificate at
 developer.apple.com. That also stops releases signed with it from opening, so
 publish a newly signed release right after.
 

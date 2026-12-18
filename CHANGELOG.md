@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-18)
 
 - **A signed download.** Varlatch for macOS is now a normal disk image on the
   release page, for Apple Silicon and Intel: signed with Apple Developer ID

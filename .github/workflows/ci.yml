@@ -1,9 +1,13 @@
 name: CI
 
+# Neither the build nor the tests use the README. CHANGELOG.md is not skipped:
+# a release is tagged on a commit that changes it, after its checks.
 on:
   pull_request:
+    paths-ignore: [README.md]
   push:
     branches: [main]
+    paths-ignore: [README.md]
 
 permissions:
   contents: read

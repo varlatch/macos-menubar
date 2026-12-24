@@ -270,7 +270,9 @@ public enum BrowserAccess {
     }
 
     public static func text(blocked: [String]) -> String {
-        let names = blocked.map { $0 == "chrome" ? "Google Chrome" : BrowserNames.displayName($0) }.joined(separator: ", ")
+        // The apps' own names, as System Settings lists them.
+        let apps = ["chrome": "Google Chrome", "edge": "Microsoft Edge", "brave": "Brave Browser"]
+        let names = blocked.map { apps[$0] ?? BrowserNames.displayName($0) }.joined(separator: ", ")
         return "macOS blocks Varlatch from reading the profiles of \(names). "
             + "In System Settings, under Privacy & Security, Files & Folders, open Varlatch and turn on \(names)."
     }

@@ -29,7 +29,7 @@ enum StatusItem {
     private static func requestSession(_ button: NSStatusBarButton) -> Bool {
         let getItem = NSSelectorFromString("statusItem")
         let request = NSSelectorFromString("_requestExpandedInterfaceSession")
-        guard let window = button.window, window.responds(to: getItem),
+        guard #available(macOS 27, *), let window = button.window, window.responds(to: getItem),
               let item = window.perform(getItem)?.takeUnretainedValue() as? NSStatusItem,
               item.responds(to: request) else { return false }
         item.perform(request)

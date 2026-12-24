@@ -122,6 +122,7 @@ enum DebugHooks {
             "browserInstallations": controller.browser.state.installations.map {
                 "\($0.install): \($0.profiles.count) profiles"
             },
+            "browserBlocked": controller.browser.state.blocked,
             "browserHiddenProfiles": controller.browser.hidden.pairs.count,
             "deviceSignIn": controller.deviceSignIn,
             // Remote renewal: what each row shows; a page link only as

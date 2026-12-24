@@ -19,53 +19,58 @@ struct PanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if browser.capable, picker == .default {
-                BrowserPickerView(target: .default, servers: store.servers.map(\.server)) { picker = nil }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-            }
             Divider()
-            // Countdowns move on their own between reads.
-            TimelineView(.periodic(from: .now, by: 10)) { context in
+            GrowingScrollView(maxHeight: Self.maxContentHeight) {
                 VStack(alignment: .leading, spacing: 0) {
-                    if let error = store.verifyError {
-                        Text(error)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 14)
-                            .padding(.top, 6)
-                    }
-                    if signIn.state != .idle {
-                        PendingSignInView(now: context.date)
+                    if browser.capable, picker == .default {
+                        BrowserPickerView(target: .default, servers: store.servers.map(\.server)) { picker = nil }
                             .padding(.horizontal, 10)
                             .padding(.top, 8)
-                            .padding(.bottom, 4)
                     }
-                    content(now: context.date)
-                    if let update = controller.installedUpdate, let running = controller.runningApp {
-                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
-                        AppUpdateView(title: AppUpdate.title(running: running, installed: update))
+                    // Countdowns move on their own between reads.
+                    TimelineView(.periodic(from: .now, by: 10)) { context in
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let error = store.verifyError {
+                                Text(error)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, 6)
+                            }
+                            if signIn.state != .idle {
+                                PendingSignInView(now: context.date)
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 8)
+                                    .padding(.bottom, 4)
+                            }
+                            content(now: context.date)
+                            if let update = controller.installedUpdate, let running = controller.runningApp {
+                                Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                                AppUpdateView(title: AppUpdate.title(running: running, installed: update))
+                            }
+                            if controller.loginItem.install == .notMoved {
+                                Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                                MoveAppView()
+                            }
+                            if let version = controller.availableAppRelease {
+                                Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                                AppReleaseView(version: version)
+                            }
+                            if let version = controller.availableRelease {
+                                Divider().padding(.horizontal, 14).padding(.vertical, 4)
+                                UpdateView(version: version)
+                            }
+                        }
                     }
-                    if controller.loginItem.install == .notMoved {
-                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
-                        MoveAppView()
-                    }
-                    if let version = controller.availableAppRelease {
-                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
-                        AppReleaseView(version: version)
-                    }
-                    if let version = controller.availableRelease {
-                        Divider().padding(.horizontal, 14).padding(.vertical, 4)
-                        UpdateView(version: version)
-                    }
+                    .padding(.vertical, 6)
                 }
             }
-            .padding(.vertical, 6)
             Divider()
             footer
         }
         .frame(width: 340)
+        .background(GeometryReader { ShrinkPanel(height: $0.size.height) })
         .onAppear {
             controller.panelOpened()
         }
@@ -76,6 +81,13 @@ struct PanelView: View {
         .onChange(of: browser.capable) { capable in
             if !capable { picker = nil }
         }
+    }
+
+    /// The room between the header and the footer on the screen the panel is
+    /// on, with some to spare below it.
+    private static var maxContentHeight: CGFloat {
+        let screen = StatusItem.button?.window?.screen ?? NSScreen.main
+        return max(240, (screen?.visibleFrame.height ?? 700) - 120)
     }
 
     private var header: some View {
@@ -140,11 +152,7 @@ struct PanelView: View {
                         detail: detail, isError: true)
         case .ready:
             if store.knownServer != nil {
-                ViewThatFits(in: .vertical) {
-                    serverRows(now: now).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { serverRows(now: now) }
-                }
-                .frame(maxHeight: 420)
+                serverRows(now: now)
             }
             if connectShown {
                 ConnectView(cancellable: store.knownServer != nil) { connecting = false }
@@ -261,6 +269,47 @@ struct PanelView: View {
         case 1: return items[0]
         case 2: return "\(items[0]) and \(items[1])"
         default: return items.dropLast().joined(separator: ", ") + ", and " + items.last!
+        }
+    }
+}
+
+/// As tall as its content, and scrolling only past `maxHeight`. A plain
+/// ScrollView also accepts less, and the menu bar panel's window keeps its
+/// height for as long as its content accepts it: whatever opened inside
+/// stayed out of sight. `fixedSize` insists on the content's height.
+struct GrowingScrollView<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        ScrollView(.vertical) { content() }
+            .frame(maxHeight: maxHeight)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Takes the panel's window back to its content's height when something in
+/// it closed. The window grows by itself, but on macOS 27 it stays that
+/// tall, with the content in the middle.
+struct ShrinkPanel: NSViewRepresentable {
+    let height: CGFloat
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        // Before macOS 27 the window shrinks by itself too.
+        guard #available(macOS 27, *) else { return }
+        let height = self.height
+        // After this layout pass; a newer height has its own turn.
+        DispatchQueue.main.async { [weak view] in
+            guard let view, let window = view.window, window.className.contains("MenuBarExtraWindow"),
+                  abs(view.frame.height - height) < 1 else { return }
+            var frame = window.frame
+            let extra = frame.height - height
+            guard height > 0, extra >= 1 else { return }
+            frame.origin.y += extra
+            frame.size.height = height
+            window.setFrame(frame, display: true)
         }
     }
 }

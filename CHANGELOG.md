@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 (2026-12-24)
+
+- **The panel grows with what you open in it.** On macOS 27 it kept the
+  height it opened with, so the browser picker and its profiles were cut off.
+  It now takes the room it needs, shrinks back afterwards, and scrolls only
+  when the screen is full.
+- **Says when macOS blocks your browser profiles.** macOS 27 keeps apps out
+  of the folders of Chrome, Edge and Brave without asking, so the picker
+  showed no profiles and no reason. It now explains that and opens the right
+  page of System Settings.
+- **All profiles…** in the picker starts open while no profile is in use yet.
+
 ## 0.6.0 (2026-12-18)
 
 - **A signed download.** Varlatch for macOS is now a normal disk image on the

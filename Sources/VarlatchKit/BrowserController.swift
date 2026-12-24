@@ -61,6 +61,7 @@ public final class BrowserController: ObservableObject {
     public let timeout: TimeInterval = 20
     private let cli: @MainActor () -> CLIInvocation?
     private let hiddenURL: URL?
+    private let openError: @Sendable (String) -> Int32
     /// Whether `browser` is there, per CLI path and version: asked once each.
     private var capabilities: [String: Bool] = [:]
     /// A question already asked and not answered yet, per key.
@@ -72,9 +73,12 @@ public final class BrowserController: ObservableObject {
 
     /// - Parameter stateDirectory: where the hidden profiles are kept; nil
     ///   keeps them in memory only.
+    /// - Parameter openError: `BrowserAccess.openError`, or a test's.
     public init(stateDirectory: URL? = nil, cli: @escaping @MainActor () -> CLIInvocation?,
+                openError: @escaping @Sendable (String) -> Int32 = { BrowserAccess.openError($0) },
                 systemOpener: @escaping (URL) -> Void) {
         self.cli = cli
+        self.openError = openError
         self.systemOpener = systemOpener
         hiddenURL = stateDirectory?.appendingPathComponent("hidden-profiles.json")
         hidden = hiddenURL.map(HiddenProfiles.load(from:)) ?? HiddenProfiles()
@@ -170,16 +174,22 @@ public final class BrowserController: ObservableObject {
         let list = await listed
         let def = await shownDefault
         var installations: [BrowserInstallation] = []
+        var blocked: [String] = []
         // Only a list that succeeded may drop hidden pairs.
         if list.succeeded, let parsed = BrowserList.parse(list.stdout) {
             installations = parsed
             var next = hidden
             next.prune(after: parsed)
             setHidden(next)
+            let home = env["HOME"] ?? NSHomeDirectory()
+            let openError = self.openError
+            blocked = await Task.detached {
+                BrowserAccess.blocked(home: home, listed: parsed.map(\.install), openError: openError)
+            }.value
         }
         let next = BrowserState(installations: installations,
                                 defaultShown: def.succeeded ? BrowserChoice.parse(def.stdout) : nil,
-                                servers: shown)
+                                servers: shown, blocked: blocked)
         if capable, next != state { state = next }
     }
 
@@ -234,6 +244,14 @@ public final class BrowserController: ObservableObject {
 
     // MARK: Opening links
 
+    private func chosenInstall(_ target: OpenTarget) -> String? {
+        switch target {
+        case .server(let s): return state.resolved(.server(s)).install
+        case .default: return state.resolved(.default).install
+        case .system: return nil
+        }
+    }
+
     /// Opens an http: or https: link in the target's choice. The link goes
     /// to the CLI on its standard input. A CLI without `browser`, or one
     /// that gives no answer, gets the system's opener, as before.
@@ -252,6 +270,10 @@ public final class BrowserController: ObservableObject {
         case let r? where r.opened == .chosen || r.opened == .system:
             return .opened
         case let r? where r.opened == .fallback:
+            if r.reason == "install-missing", let install = chosenInstall(target), state.blocked.contains(install) {
+                onNotice?("Opened in the default browser instead. " + BrowserAccess.text(blocked: [install]), false)
+                return .fallback(reason: r.reason)
+            }
             let fix = target == .default ? "the header's picture" : "the server's picture"
             onNotice?("Opened in the default browser instead: \(BrowserOpenResult.describe(reason: r.reason)). "
                       + "Choose again from \(fix) in the Varlatch panel.", false)

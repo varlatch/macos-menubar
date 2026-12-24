@@ -135,13 +135,17 @@ struct BrowserPickerView: View {
     let servers: [String]
     let close: () -> Void
     @EnvironmentObject private var browser: BrowserController
-    @State private var showAll = false
+    /// Whether "All profiles…" is open, once clicked. Until then it is open
+    /// when no profile is in use yet: there is nothing else to pick from.
+    @State private var showAllClicked: Bool?
     @State private var filter = ""
     @State private var showHidden = false
 
     var body: some View {
         let state = browser.state
         let own = state.own(target)
+        let inUse = state.inUse(servers: servers)
+        let showAll = showAllClicked ?? inUse.isEmpty
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(target == .default
@@ -167,7 +171,7 @@ struct BrowserPickerView: View {
                       current: target == .default ? own == nil : own?.isSystem == true) {
                 pick(.system)
             }
-            ForEach(state.inUse(servers: servers), id: \.self) { pair in
+            ForEach(inUse, id: \.self) { pair in
                 let row = state.row(pair)
                 PickerRow(avatar: state.avatar(for: pair), title: row.title, detail: row.detail,
                           current: own?.pair == pair) {
@@ -176,7 +180,7 @@ struct BrowserPickerView: View {
             }
             if !state.installations.isEmpty {
                 Button {
-                    showAll.toggle()
+                    showAllClicked = !showAll
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: showAll ? "chevron.down" : "chevron.right")
@@ -190,6 +194,16 @@ struct BrowserPickerView: View {
                 }
                 .buttonStyle(.plain)
                 if showAll { allProfiles(state: state, own: own) }
+            }
+            if !state.blocked.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(BrowserAccess.text(blocked: state.blocked))
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Open System Settings") { NSWorkspace.shared.open(BrowserAccess.settingsURL) }
+                        .controlSize(.small)
+                }
+                .padding(.vertical, 6)
             }
             if let own, !own.isSystem {
                 Divider().padding(.vertical, 4)
@@ -225,7 +239,7 @@ struct BrowserPickerView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             } else {
-                ScrollView {
+                GrowingScrollView(maxHeight: 264) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(rows) { row in
                             PickerRow(avatar: state.avatar(for: row.pair), title: row.title, detail: row.detail,
@@ -239,8 +253,6 @@ struct BrowserPickerView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 220)
-                .fixedSize(horizontal: false, vertical: rows.count <= 6)
             }
             if hiddenCount > 0 {
                 Toggle("Show hidden (\(hiddenCount))", isOn: $showHidden)

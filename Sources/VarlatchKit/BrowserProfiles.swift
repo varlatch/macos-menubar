@@ -238,6 +238,44 @@ public enum BrowserStoring {
     }
 }
 
+/// Which browsers macOS keeps this app from reading. Since macOS 27, the
+/// data folders of Chrome, Edge and Brave are closed to other apps until
+/// someone allows it in System Settings; macOS does not ask. The CLI runs
+/// as part of this app, is refused the same way, and then lists no such
+/// browser. Only whether the file opens is checked, nothing is read.
+public enum BrowserAccess {
+    /// Each installation's `Local State`, under the home directory, where
+    /// the CLI looks for it.
+    static let localState: [(install: String, path: String)] = [
+        ("chrome", "Google/Chrome"), ("chromium", "Chromium"), ("edge", "Microsoft Edge"),
+        ("brave", "BraveSoftware/Brave-Browser"),
+    ].map { ($0.0, "Library/Application Support/\($0.1)/Local State") }
+
+    /// The Files & Folders list in System Settings.
+    public static let settingsURL =
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
+
+    /// The installations not in `listed` whose `Local State` macOS refuses.
+    public static func blocked(home: String, listed: [String],
+                               openError: (String) -> Int32 = openError) -> [String] {
+        localState.filter { !listed.contains($0.install) && openError(home + "/" + $0.path) == EPERM }.map(\.install)
+    }
+
+    /// `errno` of opening the file for reading, 0 when it opens. macOS's
+    /// privacy refusal is EPERM; plain file permissions give EACCES.
+    public static func openError(_ path: String) -> Int32 {
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd < 0 else { close(fd); return 0 }
+        return errno
+    }
+
+    public static func text(blocked: [String]) -> String {
+        let names = blocked.map(BrowserNames.displayName).joined(separator: ", ")
+        return "macOS blocks Varlatch from reading the profiles of \(names). "
+            + "Allow it for Varlatch in System Settings, under Privacy & Security, Files & Folders."
+    }
+}
+
 /// What the app knows about browser choices: the installations here, the
 /// default choice, and each listed server's resolved choice.
 public struct BrowserState: Equatable, Sendable {
@@ -246,12 +284,15 @@ public struct BrowserState: Equatable, Sendable {
     public var defaultShown: BrowserChoice?
     /// `browser show --server <url>` per listed server.
     public var servers: [String: BrowserChoice]
+    /// Installations macOS keeps the app from reading (`BrowserAccess`).
+    public var blocked: [String]
 
     public init(installations: [BrowserInstallation] = [], defaultShown: BrowserChoice? = nil,
-                servers: [String: BrowserChoice] = [:]) {
+                servers: [String: BrowserChoice] = [:], blocked: [String] = []) {
         self.installations = installations
         self.defaultShown = defaultShown
         self.servers = servers
+        self.blocked = blocked
     }
 
     /// The stored default, or nil when there is none.

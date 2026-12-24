@@ -97,7 +97,15 @@ directory, with a filter. **Open in an app window** opens the server's own
 pages (the dashboard and the sign-in page) in a window without tabs; a
 small window mark on the picture shows it is on. The picture in the panel's
 header is the default choice: for release notes and for servers without a
-choice of their own.
+choice of their own. **All profiles…** starts open while no profile is in
+use yet.
+
+**No profiles on macOS 27?** macOS now keeps apps out of the folders of
+Chrome, Edge and Brave, without asking you. The panel then says so. Allow it
+for Varlatch in System Settings, under **Privacy & Security**, **Files &
+Folders** (**Open System Settings** goes there), and open the panel again.
+Varlatch reads the profiles' names, accounts, pictures and colours there,
+nothing else.
 
 **Hide** leaves a profile out of the full list (**Show hidden** brings it
 back). Hiding only tidies this app's list: it never changes where links

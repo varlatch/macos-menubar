@@ -333,11 +333,12 @@ struct BrowserControllerTests {
         var notices: [(String, Bool)] = []
     }
 
-    func controller(state dir: URL? = nil) -> (BrowserController, Box) {
+    func controller(state dir: URL? = nil,
+                    openError: @escaping @Sendable (String) -> Int32 = { _ in ENOENT }) -> (BrowserController, Box) {
         let box = Box()
         let fake = self.fake
         let c = BrowserController(stateDirectory: dir, cli: { (FakeCLI.path, fake.environment) },
-                                  systemOpener: { box.opened.append($0) })
+                                  openError: openError, systemOpener: { box.opened.append($0) })
         c.onNotice = { box.notices.append(($0, $1)) }
         return (c, box)
     }
@@ -464,6 +465,42 @@ struct BrowserControllerTests {
         #expect(fake.openedStdin == "https://github.com/varlatch/varlatch/releases/tag/v1.0.0\n")
         _ = await c.open(link, in: .server(a))
         #expect(fake.openedStdin == link + "\n")
+    }
+
+    /// macOS 27 refuses the data folders of Chrome, Edge and Brave: the CLI
+    /// lists nothing, and the panel has to say why.
+    @Test func browsersMacOSBlocks() async {
+        fake.setBrowserList(#"{"version":1,"installations":[]}"#)
+        let refused: @Sendable (String) -> Int32 = { $0.hasSuffix("/Google/Chrome/Local State") ? EPERM : ENOENT }
+        let (c, box) = controller(openError: refused)
+        await c.checkCapability(version: Version(0, 65, 0))
+        await c.choose(.profile(ProfilePair(install: "chrome", directory: "Default")), for: .server(a))
+        await c.refresh(servers: [a])
+        #expect(c.state.blocked == ["chrome"])
+        fake.setOpenResult(#"{"version":1,"opened":"fallback","reason":"install-missing"}"#)
+        #expect(await c.open(a, in: .server(a)) == .fallback(reason: "install-missing"))
+        #expect(box.notices.last?.0 == "Opened in the default browser instead. " + BrowserAccess.text(blocked: ["chrome"]))
+        // Allowed since: listed again, so not blocked.
+        fake.setBrowserList(listJSON)
+        await c.refresh(servers: [a])
+        #expect(c.state.blocked.isEmpty)
+        #expect(c.state.installations.first?.profiles.count == 3)
+    }
+
+    @Test func onlyMacOSRefusalsCountAsBlocked() throws {
+        let error: (String) -> Int32 = { path in
+            if path == "/Users/u/Library/Application Support/Google/Chrome/Local State" { return EPERM }
+            if path == "/Users/u/Library/Application Support/Microsoft Edge/Local State" { return EACCES }
+            if path == "/Users/u/Library/Application Support/BraveSoftware/Brave-Browser/Local State" { return EPERM }
+            return ENOENT
+        }
+        #expect(BrowserAccess.blocked(home: "/Users/u", listed: [], openError: error) == ["chrome", "brave"])
+        #expect(BrowserAccess.blocked(home: "/Users/u", listed: ["chrome"], openError: error) == ["brave"])
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(BrowserAccess.openError(dir.path) == ENOENT)
+        try Data("x".utf8).write(to: dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(BrowserAccess.openError(dir.path) == 0)
     }
 
     @Test func fallbacks() async {

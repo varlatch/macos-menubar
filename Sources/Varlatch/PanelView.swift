@@ -297,6 +297,8 @@ struct ShrinkPanel: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ view: NSView, context: Context) {
+        // Before macOS 27 the window shrinks by itself too.
+        guard #available(macOS 27, *) else { return }
         let height = self.height
         // After this layout pass; a newer height has its own turn.
         DispatchQueue.main.async { [weak view] in

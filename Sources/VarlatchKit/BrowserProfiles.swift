@@ -257,7 +257,7 @@ public enum BrowserAccess {
 
     /// The installations not in `listed` whose `Local State` macOS refuses.
     public static func blocked(home: String, listed: [String],
-                               openError: (String) -> Int32 = openError) -> [String] {
+                               openError: (String) -> Int32) -> [String] {
         localState.filter { !listed.contains($0.install) && openError(home + "/" + $0.path) == EPERM }.map(\.install)
     }
 
@@ -270,9 +270,9 @@ public enum BrowserAccess {
     }
 
     public static func text(blocked: [String]) -> String {
-        let names = blocked.map(BrowserNames.displayName).joined(separator: ", ")
+        let names = blocked.map { $0 == "chrome" ? "Google Chrome" : BrowserNames.displayName($0) }.joined(separator: ", ")
         return "macOS blocks Varlatch from reading the profiles of \(names). "
-            + "Allow it for Varlatch in System Settings, under Privacy & Security, Files & Folders."
+            + "In System Settings, under Privacy & Security, Files & Folders, open Varlatch and turn on \(names)."
     }
 }
 

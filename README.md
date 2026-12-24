@@ -101,9 +101,10 @@ choice of their own. **All profiles…** starts open while no profile is in
 use yet.
 
 **No profiles on macOS 27?** macOS now keeps apps out of the folders of
-Chrome, Edge and Brave, without asking you. The panel then says so. Allow it
-for Varlatch in System Settings, under **Privacy & Security**, **Files &
-Folders** (**Open System Settings** goes there), and open the panel again.
+Chrome, Edge and Brave, without asking you. The panel then says so. In
+System Settings, under **Privacy & Security**, **Files & Folders** (**Open
+System Settings** goes there), open **Varlatch**, turn on the browser, and
+open the panel again.
 Varlatch reads the profiles' names, accounts, pictures and colours there,
 nothing else.
 
@@ -229,7 +230,9 @@ than the version you have; never more than once an hour. The servers you used
 are remembered in `servers.json` in the same directory. The browsers and
 profiles come from `varlatch browser list --json`, which reads only the
 browsers' profile lists; their names, accounts and pictures stay in the
-panel and are never logged or written anywhere by the app.
+panel and are never logged or written anywhere by the app. For a browser
+the CLI does not list, the app checks whether macOS lets it open that
+browser's profile list, without reading it.
 
 ## Settings
 

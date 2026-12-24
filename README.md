@@ -108,6 +108,17 @@ open the panel again.
 Varlatch reads the profiles' names, accounts, pictures and colours there,
 nothing else.
 
+**The switch turns itself off again?** macOS can still hold a permission saved
+for an older Varlatch that was signed differently, such as one built by
+Homebrew before the signed app. Clear it in Terminal, open the panel once, and
+turn the browser on again:
+
+```sh
+tccutil reset SystemPolicyAppDataDetailed com.varlatch.menubar
+```
+
+This only resets Varlatch's own access to other apps' data.
+
 **Hide** leaves a profile out of the full list (**Show hidden** brings it
 back). Hiding only tidies this app's list: it never changes where links
 open, and a profile in use always shows. The app keeps the hidden profiles

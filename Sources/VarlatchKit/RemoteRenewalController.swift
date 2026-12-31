@@ -87,7 +87,8 @@ public final class RemoteRenewalController: ObservableObject {
         public var cancel = false
         /// **Ask on Phone**, in the row's menu.
         public var ask: Ask?
-        /// **Ask on Phone** as a button on the row too, after an outcome.
+        /// **Ask on Phone** as a button on the row too: after an outcome, and
+        /// from when the session is about to end.
         public var askShown = false
         public var cleanUp = false
         /// The **Remote Renewal** switch; nil when the CLI cannot change it.
@@ -863,9 +864,10 @@ public final class RemoteRenewalController: ObservableObject {
             }
             row.line = text
             row.isError = text != nil
-            if remote.enrolled, idle {
+            // Until the server says that the machine can no longer ask.
+            if remote.enrolled, idle, remote.canAsk != false {
                 row.ask = ask
-                row.askShown = text != nil
+                row.askShown = text != nil || server.health(now: now) != .ok
             }
         }
         let notice = notices[address].flatMap { text -> String? in

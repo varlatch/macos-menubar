@@ -186,8 +186,10 @@ itself.
 - After a denial, an expiry, a cancel or a refusal the app does not ask
   again on its own. The row says how it ended and offers **Ask on Phone**
   next to **Renew** (renewing at this Mac), held back until the time the
-  server gives when it asks you to wait. **Ask on Phone** is also in the
-  **…** menu.
+  server gives when it asks you to wait.
+- **Ask on Phone** is there once the session is about to end or has ended,
+  for as long as the server lets this Mac ask, and always in the **…** menu
+  until then.
 - After signing out or in again while the server could not be reached,
   the row says "Finishing sign-out when the server is reachable", with
   **Clean Up Now** (`varlatch session cleanup`).

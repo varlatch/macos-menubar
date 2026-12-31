@@ -57,17 +57,21 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
     /// A sign-out or sign-in still has to end an earlier chain on the
     /// server.
     public var chainEndPending: Bool
+    /// What the server said when it last refused this session: whether it
+    /// may still ask. Nil until then.
+    public var canAsk: Bool?
 
     public static let none = RemoteRenewalStatus()
 
     public init(enrolled: Bool = false, disabled: Bool = false, pending: Pending? = nil, lastOutcome: String? = nil,
-                retryAfter: Date? = nil, chainEndPending: Bool = false) {
+                retryAfter: Date? = nil, chainEndPending: Bool = false, canAsk: Bool? = nil) {
         self.enrolled = enrolled
         self.disabled = disabled
         self.pending = pending
         self.lastOutcome = lastOutcome
         self.retryAfter = retryAfter
         self.chainEndPending = chainEndPending
+        self.canAsk = canAsk
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,9 +82,10 @@ public struct RemoteRenewalStatus: Equatable, Sendable, Decodable {
         lastOutcome = RemoteRenewalWords.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .lastOutcome))
         retryAfter = ServerStatus.date(try? c.decodeIfPresent(String.self, forKey: .retryAfter))
         chainEndPending = (try? c.decodeIfPresent(Bool.self, forKey: .chainEndPending)) ?? false
+        canAsk = (try? c.decodeIfPresent(Bool.self, forKey: .canAsk)) ?? nil
     }
 
-    enum CodingKeys: String, CodingKey { case enrolled, disabled, pending, lastOutcome, retryAfter, chainEndPending }
+    enum CodingKeys: String, CodingKey { case enrolled, disabled, pending, lastOutcome, retryAfter, chainEndPending, canAsk }
 }
 
 public extension ServerStatus {

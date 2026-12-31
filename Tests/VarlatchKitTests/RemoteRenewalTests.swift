@@ -399,6 +399,26 @@ struct RemoteRenewalControllerTests {
         if case .notBefore? = row.ask {} else { Issue.record("the report's retryAfter should hold Ask on Phone back") }
     }
 
+    @Test func askOnPhoneShowsWhileTheMachineCanStillAsk() async {
+        fake.setStatus(FakeCLI.status())
+        let (_, remote) = await setUp()
+        let now = Date()
+        func row(_ hours: Double, _ state: RemoteRenewalStatus) -> RemoteRenewalController.Row {
+            remote.row(for: ServerStatus(server: a, issuedAt: now.addingTimeInterval((hours - 12) * 3600),
+                                         expiresAt: now.addingTimeInterval(hours * 3600), expired: hours <= 0,
+                                         expiring: hours > 0 && hours < 2, remoteRenewal: state), now: now)
+        }
+        // Never asked before: about to end, or off for a month.
+        #expect(row(1, .init(enrolled: true)).askShown)
+        #expect(row(-720, .init(enrolled: true)).askShown)
+        #expect(row(-720, .init(enrolled: true, canAsk: true)).askShown)
+        #expect(!row(10, .init(enrolled: true)).askShown)
+        // The server said it can no longer ask, also after an earlier answer.
+        #expect(row(-720, .init(enrolled: true, canAsk: false)).ask == nil)
+        let denied = row(-1, .init(enrolled: true, lastOutcome: "denied", canAsk: false))
+        #expect(denied.ask == nil && !denied.askShown && denied.line != nil)
+    }
+
     @Test func manualAskAndApproval() async {
         fake.set(["FAKE_RENEW": "approve"])
         fake.setStatus(FakeCLI.status(FakeCLI.server(a, remote: Remote.enrolled)))
